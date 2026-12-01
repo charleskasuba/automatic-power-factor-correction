@@ -12,6 +12,7 @@ from flask import Flask, jsonify, request, render_template_string
 from flask_cors import CORS
 from flask_socketio import SocketIO, emit
 from collections import deque
+import requests
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -94,6 +95,9 @@ class PFCMonitor:
         self._last_cap_states = {'cap1': False, 'cap2': False, 'cap3': False}
         self._pending_cap = {}
         self._eff_samples = {'cap1': deque(maxlen=20), 'cap2': deque(maxlen=20), 'cap3': deque(maxlen=20)}
+
+        # Assistant / browser location context
+        self.site_location = None
         
     def update_from_dict(self, d):
         """Process a data dict (from ESP32 POST or other source)"""
@@ -398,6 +402,198 @@ class PFCMonitor:
         except Exception as e:
             print(f"Tariff update error: {e}")
             return False
+
+    def _location_summary(self):
+        """Human readable description of the browser location, if known."""
+        loc = self.site_location
+        if not loc:
+            return None
+        if isinstance(loc, dict):
+            parts = []
+            if loc.get('place'):
+                parts.append(str(loc['place']))
+            lat, lon = loc.get('lat'), loc.get('lon')
+            if lat is not None and lon is not None:
+                parts.append(f"({lat}, {lon})")
+            return ', '.join(parts) if parts else None
+        return str(loc)
+
+    def _assistant_context(self):
+        """Compact live snapshot used by the assistant."""
+        d = self.current_data
+        a = self.get_analytics()
+        return {
+            'voltage': d.get('voltage'),
+            'current': d.get('current'),
+            'power_factor': d.get('power_factor'),
+            'pf_quality': d.get('pf_quality'),
+            'target_pf': d.get('target_pf'),
+            'active_power_w': d.get('real_power'),
+            'reactive_power_var': d.get('reactive_power'),
+            'load_status': d.get('load_status'),
+            'total_capacitance_uf': d.get('total_capacitance'),
+            'tripped': d.get('tripped'),
+            'energy_kwh': a['energy_kwh'],
+            'currency_symbol': a['currency_symbol'],
+            'energy_rate': a['energy_rate'],
+            'energy_cost_total': a['energy_cost_total'],
+            'pf_penalty_total': a['pf_penalty_total'],
+            'savings_total': a['savings_total'],
+            'estimated_monthly_cost': a['estimated_monthly_cost'],
+            'peak_demand_kw': a['peak_demand_kw'],
+            'peak_current_a': a['peak_current_a'],
+            'current_demand_kw': a['current_demand_kw'],
+            'cap_health': [
+                {'label': m['label'], 'health': m['health'], 'status': m['status'],
+                 'relay_ops': m['relay_ops'], 'wear': m['wear']}
+                for m in a['maintenance']
+            ],
+            'location': self._location_summary(),
+        }
+
+    def _llm_reply(self, text):
+        """Optional LLM answer when OPENAI_API_KEY is configured."""
+        api_key = os.environ.get('OPENAI_API_KEY')
+        if not api_key or not text:
+            return None
+        try:
+            system = (
+                "You are the AI assistant embedded in an Automatic Power Factor Correction "
+                "(APFC) monitoring dashboard for an ESP32 + PZEM-004T + capacitor bank system. "
+                "Answer concisely (max ~120 words) using only the live data below. If the user "
+                "asks how to improve PF, give practical, safe electrical advice. Never invent "
+                "readings. Live data: " + json.dumps(self._assistant_context())
+            )
+            resp = requests.post(
+                'https://api.openai.com/v1/chat/completions',
+                headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
+                json={
+                    'model': os.environ.get('OPENAI_MODEL', 'gpt-4o-mini'),
+                    'messages': [
+                        {'role': 'system', 'content': system},
+                        {'role': 'user', 'content': text},
+                    ],
+                    'max_tokens': 260,
+                    'temperature': 0.4,
+                },
+                timeout=8,
+            )
+            if resp.ok:
+                return resp.json()['choices'][0]['message']['content'].strip()
+        except Exception as e:
+            print(f"LLM error: {e}")
+        return None
+
+    def assistant_reply(self, message, location=None):
+        """Answer a user question about the live system (LLM if configured, else rule-based)."""
+        if location:
+            self.site_location = location
+        text = (message or '').strip()
+        q = text.lower()
+        if not text:
+            return ("Ask me about your power factor, energy cost, savings, peak demand, "
+                    "capacitor health, or how to improve PF.")
+
+        llm = self._llm_reply(text)
+        if llm:
+            return llm
+
+        d = self.current_data
+        a = self.get_analytics()
+        sym = self.tariff.get('currency_symbol', '')
+        pf = float(d.get('power_factor', 0) or 0)
+        target = float(d.get('target_pf', 0.95) or 0.95)
+        current = float(d.get('current', 0) or 0)
+        power = float(d.get('real_power', 0) or 0)
+        words = q.split()
+        first = words[0] if words else ''
+
+        def has(*needles):
+            return any(n in q for n in needles)
+
+        if first in ('hi', 'hello', 'hey', 'yo') and len(words) <= 3:
+            return ("Hi! I'm the APFC AI assistant. Ask me about live readings, power factor, "
+                    "energy cost and savings, peak demand, or capacitor/relay health.")
+        if has('what can you', 'what do you do', 'who are you'):
+            return ("I can explain your live readings, energy cost, PF penalties and savings, "
+                    "peak demand, relay/capacitor health, and how to improve power factor. "
+                    "Try 'What is my power factor?' or 'Which capacitor needs service?'")
+
+        if has('location', 'where am i', 'where is the', 'what city', 'what country', 'gps', 'map'):
+            loc = self._location_summary()
+            if loc:
+                return f"Your browser location is {loc}."
+            return ("I don't have a location yet. Allow location access in the browser and "
+                    "check the Location card on the dashboard.")
+
+        if has('what is power factor', 'explain power factor', 'meaning of power factor',
+               'define power factor') or (has('why') and has('power factor')):
+            return ("Power factor (PF) is real power divided by apparent power, from 0 to 1. "
+                    "Higher is better; utilities apply a penalty below about 0.90. This system "
+                    f"switches capacitor stages to reach the {target:.2f} target.")
+
+        if has('save', 'saving', 'saved', 'money', 'cost', 'bill', 'tariff', 'penalty',
+               'price', 'currency', 'pay', 'kwh cost'):
+            return (f"Energy used: {a['energy_kwh']:.3f} kWh. Estimated cost {sym}{a['energy_cost_total']:.2f}, "
+                    f"PF penalty {sym}{a['pf_penalty_total']:.2f}, savings from correction "
+                    f"{sym}{a['savings_total']:.2f}. Projected monthly cost {sym}{a['estimated_monthly_cost']:.2f} "
+                    f"at {sym}{a['energy_rate']:.3f}/kWh.")
+
+        if has('peak', 'demand', 'maximum', 'max load', 'highest'):
+            return (f"Peak demand is {a['peak_demand_kw']:.3f} kW at {a['peak_demand_time'] or 'n/a'}. "
+                    f"Peak current {a['peak_current_a']:.2f} A, peak power {a['peak_power_w']:.1f} W. "
+                    f"Current 15-min demand is {a['current_demand_kw']:.3f} kW.")
+
+        if has('capacitor', 'cap ', 'relay', 'maintenance', 'health', 'wear', 'degrad',
+               'service', 'replace', 'which cap'):
+            lines = [f"- {m['label']}: {m['health']:.0f}% ({m['status']}), "
+                     f"{m['relay_ops']} relay ops, wear {m['wear']:.1f}%"
+                     for m in a['maintenance']]
+            worst = min(a['maintenance'], key=lambda m: m['health'])
+            advice = ''
+            if worst['status'] in ('Service', 'Replace'):
+                advice = f" Priority: {worst['label']} is at {worst['health']:.0f}% ({worst['status']})."
+            return "Capacitor bank health:\n" + "\n".join(lines) + advice
+
+        if has('trip', 'overcurrent', 'fault', 'error', 'alarm', 'alert', 'danger'):
+            if d.get('tripped'):
+                return ("The system is TRIPPED on overcurrent. Capacitors are isolated for safety. "
+                        "Reduce the load, then reset the controller.")
+            if current > 10:
+                return f"Current is {current:.2f} A, near the critical threshold. Watch for a trip."
+            return f"No fault detected. Current is {current:.2f} A and the system is normal."
+
+        if has('improve', 'fix', 'increase', 'correct', 'better', 'raise', 'boost'):
+            if pf >= target:
+                return (f"Your PF is {pf:.3f}, already at/above the {target:.2f} target. Keep "
+                        "monitoring and maintain the capacitor bank.")
+            return (f"Your PF is {pf:.3f} vs the {target:.2f} target. The controller should connect "
+                    "capacitor stages automatically. If PF stays low, check relay operation, capacitor "
+                    "health, and whether the bank has enough steps for the load.")
+
+        if has('energy', 'consumption', 'kwh'):
+            return f"Energy consumed is {a['energy_kwh']:.3f} kWh."
+
+        if has('voltage', 'volt'):
+            return f"Voltage is {d.get('voltage', 0):.1f} V."
+
+        if has('current', 'amp', 'load'):
+            return (f"Current is {current:.2f} A with a {d.get('load_status', 'NONE')} load. "
+                    f"Active power is {power:.1f} W.")
+
+        if has('pf', 'power factor', 'factor'):
+            return (f"Power factor is {pf:.3f} ({d.get('pf_quality', 'UNKNOWN')}) vs target {target:.2f}. "
+                    f"Voltage {d.get('voltage', 0):.1f} V, current {current:.2f} A, active power "
+                    f"{power:.1f} W, {d.get('total_capacitance', 0)} uF engaged.")
+
+        if has('status', 'overview', 'summary', 'system', 'how is it', 'report'):
+            return (f"Voltage {d.get('voltage', 0):.1f} V, current {current:.2f} A, PF {pf:.3f} "
+                    f"({d.get('pf_quality', 'UNKNOWN')}), {d.get('total_capacitance', 0)} uF engaged. "
+                    f"Peak demand {a['peak_demand_kw']:.3f} kW, estimated savings {sym}{a['savings_total']:.2f}.")
+
+        return ("I can help with live readings, power factor, energy cost/savings, PF penalties, "
+                "peak demand, and capacitor/relay health. Try 'What is my power factor?' or "
+                "'Which capacitor needs service?'")
 
     def generate_recommendations(self):
         """Generate recommendations based on PF and load"""
@@ -1111,6 +1307,142 @@ HTML_TEMPLATE = '''
             margin-top: 0.35rem;
         }
         
+        .geo-map {
+            width: 100%;
+            height: 180px;
+            border: 0;
+            border-radius: 12px;
+            margin-top: 0.75rem;
+            display: none;
+        }
+        
+        .geo-link {
+            display: none;
+            margin-top: 0.75rem;
+            color: #667eea;
+            font-size: 0.8rem;
+            font-weight: 600;
+            text-decoration: none;
+        }
+        
+        .chat-toggle {
+            position: fixed;
+            right: 24px;
+            bottom: 24px;
+            width: 58px;
+            height: 58px;
+            border-radius: 50%;
+            border: none;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: #fff;
+            font-size: 1.4rem;
+            cursor: pointer;
+            box-shadow: 0 8px 24px rgba(102, 126, 234, 0.5);
+            z-index: 2000;
+        }
+        
+        .chat-toggle:hover { transform: scale(1.05); }
+        
+        .chat-panel {
+            position: fixed;
+            right: 24px;
+            bottom: 92px;
+            width: 350px;
+            max-width: calc(100vw - 32px);
+            height: 470px;
+            max-height: calc(100vh - 140px);
+            background: #1e293b;
+            border: 1px solid rgba(102, 126, 234, 0.4);
+            border-radius: 18px;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+            display: none;
+            flex-direction: column;
+            overflow: hidden;
+            z-index: 2000;
+        }
+        
+        .chat-panel.open { display: flex; }
+        
+        .chat-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 0.9rem 1rem;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            font-weight: 700;
+            font-size: 0.9rem;
+        }
+        
+        .chat-header button {
+            background: transparent;
+            border: none;
+            color: #fff;
+            font-size: 1.2rem;
+            cursor: pointer;
+            line-height: 1;
+        }
+        
+        .chat-messages {
+            flex: 1;
+            padding: 0.9rem;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 0.6rem;
+        }
+        
+        .chat-msg {
+            max-width: 85%;
+            padding: 0.6rem 0.8rem;
+            border-radius: 12px;
+            font-size: 0.82rem;
+            line-height: 1.4;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
+        
+        .chat-msg.user {
+            align-self: flex-end;
+            background: #667eea;
+            color: #fff;
+            border-bottom-right-radius: 4px;
+        }
+        
+        .chat-msg.bot {
+            align-self: flex-start;
+            background: #0f172a;
+            color: #ddd;
+            border-bottom-left-radius: 4px;
+        }
+        
+        .chat-msg.typing { color: #888; font-style: italic; }
+        
+        .chat-input-row {
+            display: flex;
+            gap: 0.5rem;
+            padding: 0.75rem;
+            border-top: 1px solid #334155;
+        }
+        
+        .chat-input {
+            flex: 1;
+            padding: 0.6rem 0.75rem;
+            border-radius: 10px;
+            border: 1px solid #334155;
+            background: #0f172a;
+            color: #eee;
+            font-size: 0.85rem;
+        }
+        
+        .chat-send {
+            width: 42px;
+            border: none;
+            border-radius: 10px;
+            background: #667eea;
+            color: #fff;
+            cursor: pointer;
+        }
+        
         @media (max-width: 768px) {
             .two-column {
                 grid-template-columns: 1fr;
@@ -1355,6 +1687,18 @@ HTML_TEMPLATE = '''
                     <div class="loading"><div class="spinner"></div> Loading...</div>
                 </div>
             </div>
+            
+            <div class="chart-container">
+                <div class="chart-title">
+                    <i class="fas fa-location-dot"></i> Site Location (Browser)
+                </div>
+                <div class="kpi-row"><span class="kpi-label">Status</span><span class="kpi-value" id="geoStatus">Waiting...</span></div>
+                <div class="kpi-row"><span class="kpi-label">Place</span><span class="kpi-value" id="geoPlace" style="font-size: 0.8rem;">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Coordinates</span><span class="kpi-value" id="geoCoords" style="font-size: 0.75rem;">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Accuracy</span><span class="kpi-value" id="geoAccuracy">--</span></div>
+                <a class="geo-link" id="geoMapLink" href="#" target="_blank" rel="noopener">Open in OpenStreetMap</a>
+                <iframe class="geo-map" id="geoMap" loading="lazy" title="Location map"></iframe>
+            </div>
         </div>
         
         <!-- Charts -->
@@ -1421,6 +1765,24 @@ HTML_TEMPLATE = '''
                 </tbody>
             </table>
         </div>
+    </div>
+    
+    <!-- AI Assistant Chat -->
+    <button class="chat-toggle" id="chatToggle" title="APFC AI Assistant">
+        <i class="fas fa-robot"></i>
+    </button>
+    <div class="chat-panel" id="chatPanel">
+        <div class="chat-header">
+            <span><i class="fas fa-robot"></i> APFC AI Assistant</span>
+            <button id="chatClose" title="Close">&times;</button>
+        </div>
+        <div class="chat-messages" id="chatMessages">
+            <div class="chat-msg bot">Hi! Ask me about your power factor, energy cost, savings, peak demand, or capacitor health.</div>
+        </div>
+        <form class="chat-input-row" id="chatForm">
+            <input class="chat-input" id="chatInput" placeholder="Ask a question..." autocomplete="off">
+            <button class="chat-send" type="submit" title="Send"><i class="fas fa-paper-plane"></i></button>
+        </form>
     </div>
     
     <script>
@@ -1932,6 +2294,110 @@ HTML_TEMPLATE = '''
             }
         }
         
+        // ---- Browser geolocation ----
+        let siteLocation = null;
+        
+        function initGeolocation() {
+            const statusEl = document.getElementById('geoStatus');
+            if (!navigator.geolocation) {
+                statusEl.textContent = 'Not supported';
+                return;
+            }
+            statusEl.textContent = 'Requesting permission...';
+            navigator.geolocation.getCurrentPosition(handleGeoSuccess, handleGeoError,
+                { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
+        }
+        
+        function handleGeoSuccess(pos) {
+            const lat = pos.coords.latitude;
+            const lon = pos.coords.longitude;
+            const acc = pos.coords.accuracy;
+            siteLocation = { lat: Number(lat.toFixed(4)), lon: Number(lon.toFixed(4)) };
+            document.getElementById('geoStatus').textContent = 'Available';
+            document.getElementById('geoCoords').textContent = lat.toFixed(4) + ', ' + lon.toFixed(4);
+            document.getElementById('geoAccuracy').textContent = Math.round(acc) + ' m';
+            
+            const link = document.getElementById('geoMapLink');
+            link.href = 'https://www.openstreetmap.org/?mlat=' + lat + '&mlon=' + lon + '#map=15/' + lat + '/' + lon;
+            link.style.display = 'inline-block';
+            
+            const map = document.getElementById('geoMap');
+            const d = 0.01;
+            map.src = 'https://www.openstreetmap.org/export/embed.html?bbox=' +
+                (lon - d) + '%2C' + (lat - d) + '%2C' + (lon + d) + '%2C' + (lat + d) +
+                '&layer=mapnik&marker=' + lat + '%2C' + lon;
+            map.style.display = 'block';
+            
+            fetch('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + lat +
+                  '&longitude=' + lon + '&localityLanguage=en')
+                .then(res => res.json())
+                .then(g => {
+                    const place = [g.city || g.locality, g.principalSubdivision, g.countryName]
+                        .filter(Boolean).join(', ');
+                    if (place) {
+                        document.getElementById('geoPlace').textContent = place;
+                        siteLocation.place = place;
+                    }
+                })
+                .catch(() => {});
+        }
+        
+        function handleGeoError(err) {
+            const statusEl = document.getElementById('geoStatus');
+            if (err.code === 1) statusEl.textContent = 'Permission denied';
+            else if (err.code === 3) statusEl.textContent = 'Timed out';
+            else statusEl.textContent = 'Unavailable';
+        }
+        
+        // ---- AI assistant chat ----
+        const chatPanel = document.getElementById('chatPanel');
+        const chatMessages = document.getElementById('chatMessages');
+        
+        document.getElementById('chatToggle').addEventListener('click', function() {
+            chatPanel.classList.toggle('open');
+            if (chatPanel.classList.contains('open')) document.getElementById('chatInput').focus();
+        });
+        
+        document.getElementById('chatClose').addEventListener('click', function() {
+            chatPanel.classList.remove('open');
+        });
+        
+        function addChatMessage(text, who) {
+            const div = document.createElement('div');
+            div.className = 'chat-msg ' + who;
+            div.textContent = text;
+            chatMessages.appendChild(div);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+            return div;
+        }
+        
+        document.getElementById('chatForm').addEventListener('submit', function(event) {
+            event.preventDefault();
+            const input = document.getElementById('chatInput');
+            const text = input.value.trim();
+            if (!text) return;
+            addChatMessage(text, 'user');
+            input.value = '';
+            const typing = addChatMessage('Thinking...', 'bot typing');
+            fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: text, location: siteLocation })
+            })
+                .then(res => res.json())
+                .then(data => {
+                    typing.classList.remove('typing');
+                    typing.textContent = data.reply || 'Sorry, I could not answer that.';
+                    chatMessages.scrollTop = chatMessages.scrollHeight;
+                })
+                .catch(() => {
+                    typing.classList.remove('typing');
+                    typing.textContent = 'Connection error. Please try again.';
+                });
+        });
+        
+        initGeolocation();
+        
         // Fetch initial data
         fetch('/api/current-data')
             .then(res => res.json())
@@ -2028,6 +2494,12 @@ def tariff():
         ok = monitor.update_tariff(d)
         return jsonify({'success': ok, 'tariff': monitor.tariff})
     return jsonify({'success': True, 'tariff': monitor.tariff})
+
+@app.route('/api/chat', methods=['POST'])
+def chat():
+    d = request.get_json(silent=True) or {}
+    reply = monitor.assistant_reply(d.get('message', ''), d.get('location'))
+    return jsonify({'success': True, 'reply': reply})
 
 @app.route('/api/health')
 def health():
