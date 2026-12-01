@@ -1307,13 +1307,40 @@ HTML_TEMPLATE = '''
             margin-top: 0.35rem;
         }
         
+        .geo-map-wrap {
+            position: relative;
+            margin-top: 0.75rem;
+        }
+        
         .geo-map {
             width: 100%;
-            height: 180px;
+            height: 190px;
             border: 0;
             border-radius: 12px;
-            margin-top: 0.75rem;
-            display: none;
+            display: block;
+            background: #0f172a;
+        }
+        
+        .geo-map-placeholder {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 0.4rem;
+            background: #0f172a;
+            border: 1px dashed #334155;
+            border-radius: 12px;
+            color: #888;
+            font-size: 0.78rem;
+            text-align: center;
+            padding: 1rem;
+        }
+        
+        .geo-map-placeholder i {
+            font-size: 1.4rem;
+            color: #667eea;
         }
         
         .geo-link {
@@ -1416,6 +1443,30 @@ HTML_TEMPLATE = '''
         }
         
         .chat-msg.typing { color: #888; font-style: italic; }
+        
+        .chat-quick {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem;
+            padding: 0.6rem 0.75rem 0;
+            max-height: 112px;
+            overflow-y: auto;
+        }
+        
+        .chat-chip {
+            background: #0f172a;
+            border: 1px solid #334155;
+            color: #bbb;
+            border-radius: 14px;
+            padding: 0.35rem 0.6rem;
+            font-size: 0.72rem;
+            cursor: pointer;
+        }
+        
+        .chat-chip:hover {
+            border-color: #667eea;
+            color: #fff;
+        }
         
         .chat-input-row {
             display: flex;
@@ -1697,7 +1748,13 @@ HTML_TEMPLATE = '''
                 <div class="kpi-row"><span class="kpi-label">Coordinates</span><span class="kpi-value" id="geoCoords" style="font-size: 0.75rem;">--</span></div>
                 <div class="kpi-row"><span class="kpi-label">Accuracy</span><span class="kpi-value" id="geoAccuracy">--</span></div>
                 <a class="geo-link" id="geoMapLink" href="#" target="_blank" rel="noopener">Open in OpenStreetMap</a>
-                <iframe class="geo-map" id="geoMap" loading="lazy" title="Location map"></iframe>
+                <div class="geo-map-wrap">
+                    <div class="geo-map-placeholder" id="geoMapPlaceholder">
+                        <i class="fas fa-map-location-dot"></i>
+                        <span id="geoMapPlaceholderText">Enable browser location to load the map</span>
+                    </div>
+                    <iframe class="geo-map" id="geoMap" loading="lazy" title="Location map"></iframe>
+                </div>
             </div>
         </div>
         
@@ -1779,6 +1836,7 @@ HTML_TEMPLATE = '''
         <div class="chat-messages" id="chatMessages">
             <div class="chat-msg bot">Hi! Ask me about your power factor, energy cost, savings, peak demand, or capacitor health.</div>
         </div>
+        <div class="chat-quick" id="chatQuick"></div>
         <form class="chat-input-row" id="chatForm">
             <input class="chat-input" id="chatInput" placeholder="Ask a question..." autocomplete="off">
             <button class="chat-send" type="submit" title="Send"><i class="fas fa-paper-plane"></i></button>
@@ -2326,7 +2384,8 @@ HTML_TEMPLATE = '''
             map.src = 'https://www.openstreetmap.org/export/embed.html?bbox=' +
                 (lon - d) + '%2C' + (lat - d) + '%2C' + (lon + d) + '%2C' + (lat + d) +
                 '&layer=mapnik&marker=' + lat + '%2C' + lon;
-            map.style.display = 'block';
+            const placeholder = document.getElementById('geoMapPlaceholder');
+            if (placeholder) placeholder.style.display = 'none';
             
             fetch('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=' + lat +
                   '&longitude=' + lon + '&localityLanguage=en')
@@ -2347,6 +2406,8 @@ HTML_TEMPLATE = '''
             if (err.code === 1) statusEl.textContent = 'Permission denied';
             else if (err.code === 3) statusEl.textContent = 'Timed out';
             else statusEl.textContent = 'Unavailable';
+            const ph = document.getElementById('geoMapPlaceholderText');
+            if (ph) ph.textContent = 'Location unavailable - allow access and reload to view the map';
         }
         
         // ---- AI assistant chat ----
@@ -2371,13 +2432,32 @@ HTML_TEMPLATE = '''
             return div;
         }
         
-        document.getElementById('chatForm').addEventListener('submit', function(event) {
-            event.preventDefault();
-            const input = document.getElementById('chatInput');
-            const text = input.value.trim();
+        // Programmed quick questions (each gets a live, data-aware answer)
+        const quickQuestions = [
+            'What is my power factor?',
+            'How can I improve PF?',
+            'How much have I saved?',
+            'Which capacitor needs service?',
+            'What is peak demand?',
+            'Where am I?',
+            'What is power factor?',
+            'System status'
+        ];
+        
+        const chatQuick = document.getElementById('chatQuick');
+        quickQuestions.forEach(function(q) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'chat-chip';
+            chip.textContent = q;
+            chip.addEventListener('click', function() { sendChatMessage(q); });
+            chatQuick.appendChild(chip);
+        });
+        
+        function sendChatMessage(text) {
+            text = (text || '').trim();
             if (!text) return;
             addChatMessage(text, 'user');
-            input.value = '';
             const typing = addChatMessage('Thinking...', 'bot typing');
             fetch('/api/chat', {
                 method: 'POST',
@@ -2394,6 +2474,14 @@ HTML_TEMPLATE = '''
                     typing.classList.remove('typing');
                     typing.textContent = 'Connection error. Please try again.';
                 });
+        }
+        
+        document.getElementById('chatForm').addEventListener('submit', function(event) {
+            event.preventDefault();
+            const input = document.getElementById('chatInput');
+            const text = input.value;
+            input.value = '';
+            sendChatMessage(text);
         });
         
         initGeolocation();
