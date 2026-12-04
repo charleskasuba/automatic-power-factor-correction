@@ -98,15 +98,53 @@ class PFCMonitor:
 
         # Assistant / browser location context
         self.site_location = None
+
+        # ============================================
+        # DEVICE CONNECTION & REMOTE CONTROL STATE
+        # ============================================
+        self.device_id = None
+        self.device_last_seen = None
+        self.telemetry_count = 0
+        self.offline_after_sec = 30
+        self.cap_values = {'cap1': 3.0, 'cap2': 6.0, 'cap3': 3.0}
+        self.device_config = {
+            'target_pf': 0.95,
+            'pf_deadband': 0.02,
+            'switch_cooldown_ms': 8000,
+            'sample_interval_ms': 3000,
+            'mode': 'auto',              # auto | manual
+            'manual_step': 0,
+            'current_critical_a': 10.0,
+            'current_warning_a': 6.5,
+            'grid_freq': 50.0,
+            'cap1_uf': 3.0,
+            'cap2_uf': 6.0,
+            'cap3_uf': 3.0,
+        }
+        self.pending_commands = []
+        self.command_seq = 0
+        self.command_log = deque(maxlen=50)
         
     def update_from_dict(self, d):
         """Process a data dict (from ESP32 POST or other source)"""
         try:
-            voltage = float(d.get('voltage', d.get('Voltage', 230)))
-            current = float(d.get('current', d.get('Current', 0)))
-            real_power = float(d.get('active_power', d.get('real_power', d.get('realPower', d.get('power_w', 0)))))
-            reactive_power = float(d.get('reactive_power', d.get('reactivePower', d.get('Reactive_Power', 0))))
-            power_factor = float(d.get('pf', d.get('power_factor', d.get('powerFactor', 0.82))))
+            def pick(*keys, default=0):
+                for k in keys:
+                    if k in d and d[k] is not None:
+                        return d[k]
+                return default
+
+            device_id = pick('device_id', 'deviceId', 'Device_ID', default=None)
+            if device_id:
+                self.device_id = str(device_id)
+
+            voltage = float(pick('voltage', 'voltage_v', 'Voltage', default=230) or 0)
+            current = float(pick('current', 'current_a', 'Current', default=0) or 0)
+            real_power = float(pick('active_power', 'active_power_w', 'real_power', 'realPower',
+                                    'power_w', default=0) or 0)
+            reactive_power = float(pick('reactive_power', 'reactive_power_var', 'reactivePower',
+                                        'Reactive_Power', default=0) or 0)
+            power_factor = float(pick('pf', 'power_factor', 'powerFactor', default=0.82) or 0)
 
             # Derive reactive power when the meter does not report it
             if (math.isnan(reactive_power) or reactive_power <= 0) and real_power > 0 and 0 < power_factor <= 1:
@@ -117,49 +155,66 @@ class PFCMonitor:
                     return v
                 if isinstance(v, str):
                     return v.lower() in ('1', 'true', 'yes', 'on')
+                if isinstance(v, (int, float)):
+                    return v != 0
                 return bool(v)
 
-            relay_step = d.get('relay_status', -1)
-            if isinstance(relay_step, int) and 0 <= relay_step <= 6:
-                step_map = {
-                    0: (0, 0, 0),
-                    1: (0, 1, 0),
-                    2: (0, 0, 1),
-                    3: (0, 1, 1),
-                    4: (1, 0, 0),
-                    5: (1, 1, 0),
-                    6: (1, 1, 1),
-                }
-                cap1, cap2, cap3 = step_map[relay_step]
+            # Work out capacitor relay states from whichever schema the device sends
+            if any(k in d for k in ('relay1_on', 'relay2_on', 'relay3_on')):
+                cap1 = to_bool(pick('relay1_on', default=False))
+                cap2 = to_bool(pick('relay2_on', default=False))
+                cap3 = to_bool(pick('relay3_on', default=False))
+            elif any(k in d for k in ('cap1', 'cap2', 'cap3', 'relay1', 'relay2', 'relay3')):
+                cap1 = to_bool(pick('relay1', 'cap1', default=False))
+                cap2 = to_bool(pick('relay2', 'cap2', default=False))
+                cap3 = to_bool(pick('relay3', 'cap3', default=False))
             else:
-                r1 = d.get('relay1', d.get('Relay1', d.get('cap1', False)))
-                r2 = d.get('relay2', d.get('Relay2', d.get('cap2', False)))
-                r3 = d.get('relay3', d.get('Relay3', d.get('cap3', False)))
-                cap1 = to_bool(r1)
-                cap2 = to_bool(r2)
-                cap3 = to_bool(r3)
+                relay_step = pick('relay_status', 'relay_step', default=-1)
+                if isinstance(relay_step, int) and 0 <= relay_step <= 6:
+                    step_map = {
+                        0: (0, 0, 0),
+                        1: (0, 1, 0),
+                        2: (0, 0, 1),
+                        3: (0, 1, 1),
+                        4: (1, 0, 0),
+                        5: (1, 1, 0),
+                        6: (1, 1, 1),
+                    }
+                    cap1, cap2, cap3 = step_map[relay_step]
+                else:
+                    cap1 = cap2 = cap3 = False
 
-            # Capacitance: cap1=3uF, cap2=6uF, cap3=3uF
-            cap_vals = {'cap1': 3, 'cap2': 6, 'cap3': 3}
-            total_cap = (cap_vals['cap1'] if cap1 else 0) + (cap_vals['cap2'] if cap2 else 0) + (cap_vals['cap3'] if cap3 else 0)
+            cap_vals = self.cap_values
+            total_cap = ((cap_vals.get('cap1', 0) if cap1 else 0)
+                         + (cap_vals.get('cap2', 0) if cap2 else 0)
+                         + (cap_vals.get('cap3', 0) if cap3 else 0))
 
-            # Use active_cap_uf directly from Arduino if available (overrides derived value)
-            active_cap_uf = d.get('active_cap_uf')
-            if active_cap_uf is not None:
-                total_cap = int(active_cap_uf)
+            # Prefer an explicit total capacitance from the firmware
+            reported_cap = pick('capacitor_uf', 'active_cap_uf', default=None)
+            if reported_cap is not None:
+                try:
+                    total_cap = float(reported_cap)
+                except (TypeError, ValueError):
+                    pass
 
             # PZEM-004T reports `energy` in kWh; `energy_wh` (if supplied) is in Wh
             if 'energy_wh' in d:
                 energy_kwh = float(d.get('energy_wh') or 0) / 1000.0
-            elif 'energy' in d:
-                energy_kwh = float(d.get('energy') or 0)
-            elif 'Energy' in d:
-                energy_kwh = float(d.get('Energy') or 0)
             else:
-                energy_kwh = 0.0
+                energy_kwh = float(pick('energy', 'energy_kwh', 'Energy', default=0) or 0)
             energy_wh = energy_kwh * 1000.0
-            apparent_power = real_power / power_factor if power_factor > 0 else voltage * current
 
+            reported_s = pick('apparent_power_va', 'apparent_power', default=None)
+            apparent_power = float(reported_s or 0) if reported_s is not None else (
+                real_power / power_factor if power_factor > 0 else voltage * current)
+            tripped = to_bool(pick('tripped', 'trip', default=self.current_data.get('tripped', False)))
+
+            # Track device connectivity
+            self.device_last_seen = time.time()
+            self.telemetry_count += 1
+
+            self.current_data['device_id'] = self.device_id
+            self.current_data['target_pf'] = self.device_config['target_pf']
             self.current_data['voltage'] = voltage
             self.current_data['current'] = current
             self.current_data['power_factor'] = power_factor
@@ -174,7 +229,7 @@ class PFCMonitor:
             self.current_data['total_capacitance'] = total_cap
             self.current_data['relay_state'] = bool(cap1 or cap2 or cap3)
             self.current_data['pf_correction_active'] = bool(cap1 or cap2 or cap3)
-            self.current_data['tripped'] = d.get('tripped', False)
+            self.current_data['tripped'] = tripped
 
             if current > 30:
                 self.current_data['load_status'] = 'HEAVY'
@@ -277,7 +332,7 @@ class PFCMonitor:
 
         # ---- Capacitor health & relay wear ----
         caps = {'cap1': bool(cap1), 'cap2': bool(cap2), 'cap3': bool(cap3)}
-        caps_uf = {'cap1': 3.0, 'cap2': 6.0, 'cap3': 3.0}
+        caps_uf = self.cap_values
         for key in ('cap1', 'cap2', 'cap3'):
             prev = self._last_cap_states.get(key, False)
             cur = caps[key]
@@ -311,8 +366,12 @@ class PFCMonitor:
                 'samples': bucket['count'],
             })
 
-        labels = {'cap1': '3 uF (Relay 1)', 'cap2': '6 uF (Relay 2)', 'cap3': '3 uF (Relay 3)'}
-        caps_uf = {'cap1': 3.0, 'cap2': 6.0, 'cap3': 3.0}
+        caps_uf = self.cap_values
+        labels = {
+            'cap1': f"{caps_uf['cap1']:g} uF (Relay 1)",
+            'cap2': f"{caps_uf['cap2']:g} uF (Relay 2)",
+            'cap3': f"{caps_uf['cap3']:g} uF (Relay 3)",
+        }
         max_ops = max(1, int(self.tariff['relay_max_ops']))
         maintenance = []
         for key in ('cap1', 'cap2', 'cap3'):
@@ -369,6 +428,7 @@ class PFCMonitor:
             'peak_demand_time': self.peak_demand_time,
             'hourly_profile': hourly,
             'maintenance': maintenance,
+            'cap_values': {k: float(v) for k, v in self.cap_values.items()},
             'samples': self._sample_count,
         }
 
@@ -402,6 +462,110 @@ class PFCMonitor:
         except Exception as e:
             print(f"Tariff update error: {e}")
             return False
+
+    def is_device_online(self):
+        return (self.device_last_seen is not None
+                and (time.time() - self.device_last_seen) <= self.offline_after_sec)
+
+    def get_device_status(self):
+        now = time.time()
+        last_seen = None
+        seconds = None
+        if self.device_last_seen is not None:
+            last_seen = datetime.fromtimestamp(self.device_last_seen).strftime('%Y-%m-%d %H:%M:%S')
+            seconds = round(now - self.device_last_seen, 1)
+        return {
+            'device_id': self.device_id or 'unknown',
+            'online': self.is_device_online(),
+            'last_seen': last_seen or 'never',
+            'seconds_since_seen': seconds,
+            'offline_after_sec': self.offline_after_sec,
+            'telemetry_count': self.telemetry_count,
+            'pending_commands': len(self.pending_commands),
+            'config': dict(self.device_config),
+            'commands': list(self.pending_commands),
+        }
+
+    def update_device_config(self, d):
+        """Update the firmware configuration (also served to the ESP32)."""
+        try:
+            cfg = self.device_config
+            if 'target_pf' in d:
+                cfg['target_pf'] = max(0.5, min(1.0, float(d['target_pf'])))
+            if 'pf_deadband' in d:
+                cfg['pf_deadband'] = max(0.0, min(0.2, float(d['pf_deadband'])))
+            if 'switch_cooldown_ms' in d:
+                cfg['switch_cooldown_ms'] = max(0, int(d['switch_cooldown_ms']))
+            if 'sample_interval_ms' in d:
+                cfg['sample_interval_ms'] = max(500, int(d['sample_interval_ms']))
+            if 'mode' in d:
+                cfg['mode'] = 'manual' if str(d['mode']).lower() == 'manual' else 'auto'
+            if 'manual_step' in d:
+                cfg['manual_step'] = max(0, min(5, int(d['manual_step'])))
+            if 'current_critical_a' in d:
+                cfg['current_critical_a'] = max(0.0, float(d['current_critical_a']))
+            if 'current_warning_a' in d:
+                cfg['current_warning_a'] = max(0.0, float(d['current_warning_a']))
+            if 'grid_freq' in d:
+                f = float(d['grid_freq'])
+                if 40.0 <= f <= 70.0:
+                    cfg['grid_freq'] = f
+                    self.tariff['grid_freq'] = f
+            if 'cap1_uf' in d:
+                cfg['cap1_uf'] = max(0.0, float(d['cap1_uf']))
+            if 'cap2_uf' in d:
+                cfg['cap2_uf'] = max(0.0, float(d['cap2_uf']))
+            if 'cap3_uf' in d:
+                cfg['cap3_uf'] = max(0.0, float(d['cap3_uf']))
+
+            self.cap_values = {
+                'cap1': cfg['cap1_uf'],
+                'cap2': cfg['cap2_uf'],
+                'cap3': cfg['cap3_uf'],
+            }
+            self.current_data['target_pf'] = cfg['target_pf']
+            socketio.emit('device_status_update', self.get_device_status())
+            socketio.emit('analytics_update', self.get_analytics())
+            return True
+        except Exception as e:
+            print(f"Device config error: {e}")
+            return False
+
+    def queue_command(self, command, value=None):
+        """Queue a one-shot command for the ESP32 to pick up on its next poll."""
+        if not command:
+            return None
+        self.command_seq += 1
+        cmd = {
+            'id': self.command_seq,
+            'command': str(command),
+            'value': value,
+            'issued': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        self.pending_commands.append(cmd)
+        if len(self.pending_commands) > 20:
+            self.pending_commands = self.pending_commands[-20:]
+        self.command_log.append(dict(cmd, status='queued'))
+        socketio.emit('device_status_update', self.get_device_status())
+        return cmd
+
+    def drain_commands(self, device_id=None):
+        """Return and clear pending commands (called by the ESP32)."""
+        cmds = list(self.pending_commands)
+        self.pending_commands = []
+        return cmds
+
+    def ack_commands(self, ids):
+        acked = set()
+        for i in ids or []:
+            try:
+                acked.add(int(i))
+            except (TypeError, ValueError):
+                pass
+        for entry in self.command_log:
+            if entry.get('id') in acked:
+                entry['status'] = 'ack'
+        socketio.emit('device_status_update', self.get_device_status())
 
     def _location_summary(self):
         """Human readable description of the browser location, if known."""
@@ -1756,6 +1920,32 @@ HTML_TEMPLATE = '''
                     <iframe class="geo-map" id="geoMap" loading="lazy" title="Location map"></iframe>
                 </div>
             </div>
+            
+            <div class="chart-container">
+                <div class="chart-title">
+                    <i class="fas fa-sliders-h"></i> Device Control
+                </div>
+                <div class="kpi-row"><span class="kpi-label">Device</span><span class="kpi-value" id="devId">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Connection</span><span class="kpi-value" id="devOnline">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Last Seen</span><span class="kpi-value" id="devLastSeen" style="font-size: 0.75rem;">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Telemetry Packets</span><span class="kpi-value" id="devPackets">0</span></div>
+                <div class="tariff-form" style="margin-top: 1rem;">
+                    <div><label>Target PF</label><input type="number" step="0.01" id="cfgTargetPf"></div>
+                    <div><label>PF Deadband</label><input type="number" step="0.01" id="cfgDeadband"></div>
+                    <div><label>Current Critical (A)</label><input type="number" step="0.1" id="cfgCurrentCritical"></div>
+                    <div><label>Mode</label><select id="cfgMode" style="width: 100%; padding: 0.5rem; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #eee; font-size: 0.85rem;"><option value="auto">Auto</option><option value="manual">Manual</option></select></div>
+                    <div><label>Manual Step</label><input type="number" step="1" min="0" max="5" id="cfgManualStep"></div>
+                    <div><label>Sample Interval (ms)</label><input type="number" step="500" id="cfgSampleMs"></div>
+                    <div><label>Cap 1 (uF)</label><input type="number" step="0.5" id="cfgCap1"></div>
+                    <div><label>Cap 2 (uF)</label><input type="number" step="0.5" id="cfgCap2"></div>
+                    <div><label>Cap 3 (uF)</label><input type="number" step="0.5" id="cfgCap3"></div>
+                    <div><label>Grid Freq (Hz)</label><input type="number" step="1" id="cfgGridFreq"></div>
+                </div>
+                <div style="display: flex; gap: 0.5rem;">
+                    <button class="btn-primary" id="saveConfigBtn" style="flex: 1;">Save Config</button>
+                    <button class="btn-primary" id="resetTripBtn" style="flex: 1; background: #ef4444;">Reset Trip</button>
+                </div>
+            </div>
         </div>
         
         <!-- Charts -->
@@ -2298,6 +2488,15 @@ HTML_TEMPLATE = '''
                     `;
                 }).join('');
             }
+            if (a.cap_values) {
+                const setCapLabel = (sel, v) => {
+                    const el = document.querySelector(sel + ' .capacitor-value');
+                    if (el && v !== undefined && v !== null) el.textContent = Number(v).toFixed(0) + ' μF';
+                };
+                setCapLabel('#cap1', a.cap_values.cap1);
+                setCapLabel('#cap2', a.cap_values.cap2);
+                setCapLabel('#cap3', a.cap_values.cap3);
+            }
         }
         
         document.getElementById('saveTariffBtn').addEventListener('click', function() {
@@ -2351,6 +2550,83 @@ HTML_TEMPLATE = '''
                 container.removeChild(container.lastChild);
             }
         }
+        
+        // ---- Device status & remote control ----
+        function setConfigValue(id, val) {
+            const el = document.getElementById(id);
+            if (el && document.activeElement !== el && val !== undefined && val !== null) el.value = val;
+        }
+        
+        function updateDeviceStatus(status) {
+            if (!status) return;
+            const dev = status.device || status;
+            document.getElementById('devId').textContent = dev.device_id || 'unknown';
+            const onlineEl = document.getElementById('devOnline');
+            onlineEl.textContent = dev.online ? 'Online' : 'Offline';
+            onlineEl.style.color = dev.online ? '#10b981' : '#ef4444';
+            document.getElementById('devLastSeen').textContent = dev.last_seen || 'never';
+            document.getElementById('devPackets').textContent = dev.telemetry_count || 0;
+            
+            const cfg = dev.config || {};
+            setConfigValue('cfgTargetPf', cfg.target_pf);
+            setConfigValue('cfgDeadband', cfg.pf_deadband);
+            setConfigValue('cfgCurrentCritical', cfg.current_critical_a);
+            setConfigValue('cfgManualStep', cfg.manual_step);
+            setConfigValue('cfgSampleMs', cfg.sample_interval_ms);
+            setConfigValue('cfgCap1', cfg.cap1_uf);
+            setConfigValue('cfgCap2', cfg.cap2_uf);
+            setConfigValue('cfgCap3', cfg.cap3_uf);
+            setConfigValue('cfgGridFreq', cfg.grid_freq);
+            const modeEl = document.getElementById('cfgMode');
+            if (modeEl && document.activeElement !== modeEl && cfg.mode) modeEl.value = cfg.mode;
+        }
+        
+        function loadDeviceStatus() {
+            fetch('/api/device/status')
+                .then(res => res.json())
+                .then(data => { if (data.success) updateDeviceStatus(data.device); })
+                .catch(() => {});
+        }
+        
+        document.getElementById('saveConfigBtn').addEventListener('click', function() {
+            const payload = {
+                target_pf: parseFloat(document.getElementById('cfgTargetPf').value),
+                pf_deadband: parseFloat(document.getElementById('cfgDeadband').value),
+                current_critical_a: parseFloat(document.getElementById('cfgCurrentCritical').value),
+                mode: document.getElementById('cfgMode').value,
+                manual_step: parseInt(document.getElementById('cfgManualStep').value, 10) || 0,
+                sample_interval_ms: parseInt(document.getElementById('cfgSampleMs').value, 10) || 3000,
+                cap1_uf: parseFloat(document.getElementById('cfgCap1').value),
+                cap2_uf: parseFloat(document.getElementById('cfgCap2').value),
+                cap3_uf: parseFloat(document.getElementById('cfgCap3').value),
+                grid_freq: parseFloat(document.getElementById('cfgGridFreq').value)
+            };
+            const btn = this;
+            btn.textContent = 'Saving...';
+            fetch('/api/device/config', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            })
+                .then(res => res.json())
+                .finally(() => { btn.textContent = 'Save Config'; loadDeviceStatus(); });
+        });
+        
+        document.getElementById('resetTripBtn').addEventListener('click', function() {
+            const btn = this;
+            btn.textContent = 'Sent...';
+            fetch('/api/device/command', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ command: 'reset_trip' })
+            })
+                .then(res => res.json())
+                .finally(() => { btn.textContent = 'Reset Trip'; });
+        });
+        
+        socket.on('device_status_update', function(status) { updateDeviceStatus(status); });
+        loadDeviceStatus();
+        setInterval(loadDeviceStatus, 10000);
         
         // ---- Browser geolocation ----
         let siteLocation = null;
@@ -2531,11 +2807,13 @@ def index():
     return render_template_string(HTML_TEMPLATE)
 
 @app.route('/api/data', methods=['POST'])
+@app.route('/api/telemetry', methods=['POST'])
+@app.route('/api/device/telemetry', methods=['POST'])
 def receive_data():
-    d = request.get_json()
+    d = request.get_json(silent=True)
     if d:
-        monitor.update_from_dict(d)
-        return jsonify({'success': True})
+        ok = monitor.update_from_dict(d)
+        return jsonify({'success': ok, 'config': monitor.device_config})
     return jsonify({'success': False, 'error': 'No data'}), 400
 
 @app.route('/api/current-data')
@@ -2589,14 +2867,63 @@ def chat():
     reply = monitor.assistant_reply(d.get('message', ''), d.get('location'))
     return jsonify({'success': True, 'reply': reply})
 
+@app.route('/api/device/config', methods=['GET', 'POST'])
+def device_config():
+    if request.method == 'POST':
+        d = request.get_json(silent=True) or {}
+        ok = monitor.update_device_config(d)
+        return jsonify({'success': ok, 'config': monitor.device_config})
+    return jsonify({'success': True, 'config': monitor.device_config})
+
+@app.route('/api/config')
+def config_alias():
+    return jsonify({'success': True, 'config': monitor.device_config})
+
+@app.route('/api/device/commands', methods=['GET', 'POST'])
+@app.route('/api/commands', methods=['GET', 'POST'])
+def device_commands():
+    if request.method == 'POST':
+        d = request.get_json(silent=True) or {}
+        cmd = monitor.queue_command(d.get('command'), d.get('value'))
+        return jsonify({'success': bool(cmd), 'command': cmd,
+                        'pending': len(monitor.pending_commands)})
+    cmds = monitor.drain_commands(request.args.get('device_id'))
+    return jsonify({
+        'success': True,
+        'commands': cmds,
+        'config': monitor.device_config,
+        'server_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+    })
+
+@app.route('/api/device/command', methods=['POST'])
+@app.route('/api/command', methods=['POST'])
+def device_command():
+    d = request.get_json(silent=True) or {}
+    cmd = monitor.queue_command(d.get('command'), d.get('value'))
+    return jsonify({'success': bool(cmd), 'command': cmd,
+                    'pending': len(monitor.pending_commands)})
+
+@app.route('/api/device/ack', methods=['POST'])
+def device_ack():
+    d = request.get_json(silent=True) or {}
+    monitor.ack_commands(d.get('ids', []))
+    return jsonify({'success': True})
+
+@app.route('/api/device/status')
+def device_status():
+    return jsonify({'success': True, 'device': monitor.get_device_status()})
+
 @app.route('/api/health')
 def health():
     return jsonify({
         'status': 'ok',
         'service': 'power-factor-correction',
-        'version': '3.2',
+        'version': '3.3',
         'last_data': monitor.current_data.get('timestamp', 'never'),
-        'data_points': len(monitor.data_history)
+        'data_points': len(monitor.data_history),
+        'device_id': monitor.device_id,
+        'device_online': monitor.is_device_online(),
+        'telemetry_count': monitor.telemetry_count,
     })
 
 # ============================================
@@ -2609,10 +2936,12 @@ if __name__ == '__main__':
     print("Developer: SIMON")
     print("------------------------------------------")
     print("🌐 Web Dashboard: http://localhost:5000")
-    print("📡 ESP32 POST endpoint: /api/data")
+    print("📡 ESP32 telemetry: POST /api/telemetry (alias /api/data)")
+    print("⚙️  Device config:   GET/POST /api/device/config")
+    print("🎮 Device commands: GET/POST /api/device/commands")
+    print("📊 Device status:   GET /api/device/status")
     print("🔄 Real-time updates via WebSocket")
     print("💡 PF Correction Target: 0.95")
-    print("📊 Capacitor Bank: 3μF, 6μF, 3μF (12μF total)")
     print("="*60)
     print()
     
