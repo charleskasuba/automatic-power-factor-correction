@@ -207,6 +207,13 @@ class PFCMonitor:
             reported_s = pick('apparent_power_va', 'apparent_power', default=None)
             apparent_power = float(reported_s or 0) if reported_s is not None else (
                 real_power / power_factor if power_factor > 0 else voltage * current)
+
+            # The PZEM sometimes returns PF = 0/NaN at light loads; derive it from P and S
+            if (math.isnan(power_factor) or power_factor <= 0) and apparent_power > 0 and real_power > 0:
+                power_factor = max(0.0, min(1.0, real_power / apparent_power))
+                if reactive_power <= 0:
+                    reactive_power = math.sqrt(max(0.0, apparent_power ** 2 - real_power ** 2))
+
             tripped = to_bool(pick('tripped', 'trip', default=self.current_data.get('tripped', False)))
 
             # Track device connectivity

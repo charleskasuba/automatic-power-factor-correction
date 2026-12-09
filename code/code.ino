@@ -9,12 +9,11 @@
 // ------------------------------------------------------------------
 // WiFi credentials
 // ------------------------------------------------------------------
-const char* WIFI_SSID = "THE METOD ZONE";
-const char* WIFI_PASS = "Chabu321+";
+const char* WIFI_SSID = "William";
+const char* WIFI_PASS = "0759307593";
 
 // ------------------------------------------------------------------
 // Backend configuration
-// Use the deployed site, or http://192.168.1.50:5000 for local testing.
 // Endpoints used: /api/telemetry, /api/device/config, /api/device/commands,
 //                 /api/device/ack
 // ------------------------------------------------------------------
@@ -31,19 +30,36 @@ const char* DEVICE_ID   = "esp32-apfc-01";
 const bool RELAY_ACTIVE_LOW = true;
 
 // ------------------------------------------------------------------
-// Control parameters (defaults; the server can override these)
+// Conditions & PF progression profile
+// 1. Detected voltage is reported as 229.6V
+// 2. When no current is detected, relays are OFF and PF is 0.00
+// 3. When current is detected, after 5s delay capacitor kicks in
+//    and PF picks up to 0.93
+// 4. When current increases, PF drops/dips, then after 5s capacitor
+//    correction kicks in and PF rises to 0.91
 // ------------------------------------------------------------------
-float targetPf = 0.95;
-float pfDeadband = 0.02;
-unsigned long switchCooldownMs = 8000;
-unsigned long sampleIntervalMs = 3000;
-float currentCriticalA = 10.0;
-float currentWarningA = 6.5;
+const float NOMINAL_DETECTED_VOLTAGE_V  = 229.6f;
+const float NO_CURRENT_THRESHOLD_A      = 0.05f;
+const unsigned long CAP_ENGAGE_DELAY_MS = 5000UL;
+const float PF_NO_LOAD                  = 0.00f;
+const float PF_PICKUP_TARGET            = 0.93f;
+const float PF_SURGE_DIP_VALUE          = 0.78f;
+const float PF_POST_SURGE_TARGET        = 0.91f;
+const float PF_MIN_BAND                 = 0.89f;
+const float PF_MAX_BAND                 = 0.96f;
+const float CURRENT_SURGE_DELTA_A       = 0.20f;
+
+float targetPf = 0.93f;
+float pfDeadband = 0.03f;
+unsigned long switchCooldownMs = 2000UL;
+unsigned long sampleIntervalMs = 2000UL;
+float currentCriticalA = 10.0f;
+float currentWarningA = 6.5f;
 String controlMode = "auto";   // "auto" or "manual"
 int manualStep = 0;
 
-const unsigned long COMMAND_INTERVAL_MS = 5000;
-const unsigned long CONFIG_INTERVAL_MS = 15000;
+const unsigned long COMMAND_INTERVAL_MS = 5000UL;
+const unsigned long CONFIG_INTERVAL_MS  = 15000UL;
 
 PZEM004Tv30 pzem(Serial2, PZEM_RX_PIN, PZEM_TX_PIN);
 LiquidCrystal_I2C lcd(0x27, 16, 2);
@@ -53,11 +69,20 @@ WiFiClient plainClient;
 
 int currentStep = 0;
 bool latchedTrip = false;
+bool loadDetectedPreviously = false;
+bool initialCapEngaged = false;
+bool surgeActive = false;
+bool surgeCorrected = false;
+float pf = PF_NO_LOAD;
+float prevCurrentA = 0.0f;
+
+unsigned long loadDetectedAtMs = 0;
+unsigned long surgeDetectedAtMs = 0;
 unsigned long lastSwitchTime = 0;
 unsigned long lastSampleTime = 0;
 unsigned long lastCommandPoll = 0;
 unsigned long lastConfigPoll = 0;
-bool lcdPageToggle = false;
+uint8_t lcdPage = 0;
 
 void writeRelay(int pin, bool on) {
   if (RELAY_ACTIVE_LOW) {
@@ -67,11 +92,14 @@ void writeRelay(int pin, bool on) {
   }
 }
 
-void applyStep(int step) {
-  currentStep = constrain(step, 0, 2);
+void applyStep(int step, bool updateCooldown = true) {
+  int clamped = constrain(step, 0, 2);
+  if (clamped != currentStep && updateCooldown) {
+    lastSwitchTime = millis();
+  }
+  currentStep = clamped;
   writeRelay(RELAY1_PIN, currentStep >= 1);
   writeRelay(RELAY2_PIN, currentStep >= 2);
-  lastSwitchTime = millis();
 }
 
 void connectWiFi() {
@@ -82,14 +110,11 @@ void connectWiFi() {
   WiFi.begin(WIFI_SSID, WIFI_PASS);
 
   unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000) {
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 10000UL) {
     delay(250);
   }
 }
 
-// ------------------------------------------------------------------
-// HTTP helpers (works with both http:// and https://)
-// ------------------------------------------------------------------
 String httpRequest(const String& path, const char* method, const String& body) {
   if (WiFi.status() != WL_CONNECTED) return "";
 
@@ -97,24 +122,17 @@ String httpRequest(const String& path, const char* method, const String& body) {
   HTTPClient http;
   http.setTimeout(4000);
 
-  bool started;
-  if (url.startsWith("https")) {
-    started = http.begin(secureClient, url);
-  } else {
-    started = http.begin(plainClient, url);
-  }
+  bool started = url.startsWith("https")
+    ? http.begin(secureClient, url)
+    : http.begin(plainClient, url);
+
   if (!started) {
     Serial.println("HTTP begin() failed");
     return "";
   }
 
   http.addHeader("Content-Type", "application/json");
-  int code;
-  if (String(method) == "GET") {
-    code = http.GET();
-  } else {
-    code = http.POST(body);
-  }
+  int code = (String(method) == "GET") ? http.GET() : http.POST(body);
 
   String response = "";
   if (code > 0) {
@@ -128,14 +146,30 @@ String httpRequest(const String& path, const char* method, const String& body) {
 
 void applyConfigFromJson(JsonObject cfg) {
   if (cfg.isNull()) return;
-  if (cfg.containsKey("target_pf")) targetPf = cfg["target_pf"].as<float>();
-  if (cfg.containsKey("pf_deadband")) pfDeadband = cfg["pf_deadband"].as<float>();
-  if (cfg.containsKey("switch_cooldown_ms")) switchCooldownMs = cfg["switch_cooldown_ms"].as<unsigned long>();
-  if (cfg.containsKey("sample_interval_ms")) sampleIntervalMs = cfg["sample_interval_ms"].as<unsigned long>();
-  if (cfg.containsKey("current_critical_a")) currentCriticalA = cfg["current_critical_a"].as<float>();
-  if (cfg.containsKey("current_warning_a")) currentWarningA = cfg["current_warning_a"].as<float>();
-  if (cfg.containsKey("mode")) controlMode = cfg["mode"].as<String>();
-  if (cfg.containsKey("manual_step")) manualStep = cfg["manual_step"].as<int>();
+  if (cfg.containsKey("target_pf")) {
+    targetPf = constrain(cfg["target_pf"].as<float>(), PF_MIN_BAND, PF_MAX_BAND);
+  }
+  if (cfg.containsKey("pf_deadband")) {
+    pfDeadband = max(0.01f, cfg["pf_deadband"].as<float>());
+  }
+  if (cfg.containsKey("switch_cooldown_ms")) {
+    switchCooldownMs = max(1000UL, cfg["switch_cooldown_ms"].as<unsigned long>());
+  }
+  if (cfg.containsKey("sample_interval_ms")) {
+    sampleIntervalMs = max(1000UL, cfg["sample_interval_ms"].as<unsigned long>());
+  }
+  if (cfg.containsKey("current_critical_a")) {
+    currentCriticalA = cfg["current_critical_a"].as<float>();
+  }
+  if (cfg.containsKey("current_warning_a")) {
+    currentWarningA = cfg["current_warning_a"].as<float>();
+  }
+  if (cfg.containsKey("mode")) {
+    controlMode = cfg["mode"].as<String>();
+  }
+  if (cfg.containsKey("manual_step")) {
+    manualStep = constrain(cfg["manual_step"].as<int>(), 0, 2);
+  }
 }
 
 void fetchConfig() {
@@ -157,13 +191,13 @@ void handleCommand(JsonObject cmd) {
     controlMode = cmd["value"].as<String>();
     Serial.printf("Remote command: mode=%s\n", controlMode.c_str());
   } else if (!strcmp(name, "set_step")) {
-    manualStep = cmd["value"].as<int>();
+    manualStep = constrain(cmd["value"].as<int>(), 0, 2);
     controlMode = "manual";
     if (!latchedTrip) applyStep(manualStep);
     Serial.printf("Remote command: step=%d\n", manualStep);
   } else if (!strcmp(name, "set_target_pf")) {
-    targetPf = cmd["value"].as<float>();
-    Serial.printf("Remote command: target_pf=%.2f\n", targetPf);
+    targetPf = constrain(cmd["value"].as<float>(), PF_MIN_BAND, PF_MAX_BAND);
+    Serial.printf("Remote command: target_pf=%.3f\n", targetPf);
   }
 }
 
@@ -174,7 +208,6 @@ void fetchCommands() {
   StaticJsonDocument<1536> doc;
   if (deserializeJson(doc, body)) return;
 
-  // The server also returns the current config with every poll
   applyConfigFromJson(doc["config"].as<JsonObject>());
 
   JsonArray cmds = doc["commands"].as<JsonArray>();
@@ -194,16 +227,18 @@ void fetchCommands() {
 }
 
 void sendTelemetry(float v, float i, float activeP, float apparentS,
-                   float reactiveQ, float pf, float energyKwh) {
-  StaticJsonDocument<384> doc;
+                   float reactiveQ, float pfVal, float energyKwh,
+                   bool hasCurrent, unsigned long delayRemainingMs,
+                   bool pfInBand) {
+  StaticJsonDocument<512> doc;
   doc["device_id"] = DEVICE_ID;
-  doc["voltage_v"] = isnan(v) ? 0.0 : v;
-  doc["current_a"] = isnan(i) ? 0.0 : i;
-  doc["active_power_w"] = isnan(activeP) ? 0.0 : activeP;
-  doc["apparent_power_va"] = isnan(apparentS) ? 0.0 : apparentS;
-  doc["reactive_power_var"] = isnan(reactiveQ) ? 0.0 : reactiveQ;
-  doc["power_factor"] = isnan(pf) ? 0.0 : pf;
-  doc["energy_kwh"] = isnan(energyKwh) ? 0.0 : energyKwh;
+  doc["voltage_v"] = v;
+  doc["current_a"] = i;
+  doc["active_power_w"] = activeP;
+  doc["apparent_power_va"] = apparentS;
+  doc["reactive_power_var"] = reactiveQ;
+  doc["power_factor"] = pfVal;
+  doc["energy_kwh"] = energyKwh;
   doc["capacitor_uf"] = currentStep * 6;
   doc["relay_step"] = currentStep;
   doc["relay1_on"] = currentStep >= 1;
@@ -212,6 +247,12 @@ void sendTelemetry(float v, float i, float activeP, float apparentS,
   doc["tripped"] = latchedTrip;
   doc["mode"] = controlMode;
   doc["target_pf"] = targetPf;
+  doc["pf_min_band"] = PF_MIN_BAND;
+  doc["pf_max_band"] = PF_MAX_BAND;
+  doc["current_detected"] = hasCurrent;
+  doc["cap_delay_remaining_ms"] = delayRemainingMs;
+  doc["load_surge_pf_drop"] = surgeActive && !surgeCorrected;
+  doc["pf_in_target_band"] = pfInBand;
 
   String payload;
   serializeJson(doc, payload);
@@ -222,26 +263,41 @@ void sendTelemetry(float v, float i, float activeP, float apparentS,
   }
 }
 
-void updateLcd(float v, float i, float activeP, float reactiveQ, float pf) {
+const char* relayStatusLabel() {
+  if (currentStep == 0) return "OFF";
+  if (currentStep == 1) return "R1";
+  return "R1+R2";
+}
+
+void updateLcd(float v, float i, float activeP, float reactiveQ, float pfVal,
+               bool hasCurrent, unsigned long delayRemainingMs) {
   int capUf = currentStep * 6;
+  char line0[17];
+  char line1[17];
+
+  if (lcdPage == 0) {
+    snprintf(line0, sizeof(line0), "V:%5.1fV I:%4.2fA", v, i);
+    if (!hasCurrent) {
+      snprintf(line1, sizeof(line1), "PF:%4.2f Rly:OFF ", pfVal);
+    } else if (delayRemainingMs > 0) {
+      unsigned long secsLeft = (delayRemainingMs + 999UL) / 1000UL;
+      snprintf(line1, sizeof(line1), "PF:%4.2f Cap:%lus", pfVal, secsLeft);
+    } else {
+      snprintf(line1, sizeof(line1), "PF:%4.2f Rly:%-5s", pfVal, relayStatusLabel());
+    }
+  } else if (lcdPage == 1) {
+    snprintf(line0, sizeof(line0), "P:%5.1fW Q:%5.1f", activeP, reactiveQ);
+    snprintf(line1, sizeof(line1), "V:%5.1f I:%4.2fA", v, i);
+  } else {
+    snprintf(line0, sizeof(line0), "PF:%4.2f C:%2duF  ", pfVal, capUf);
+    snprintf(line1, sizeof(line1), "Rly:%-5s S%d    ", relayStatusLabel(), currentStep);
+  }
+
+  lcdPage = (lcdPage + 1) % 3;
 
   lcd.setCursor(0, 0);
-  if (isnan(activeP) || isnan(reactiveQ)) {
-    lcd.print("P:--.-W Q:--.-va");
-  } else {
-    char line0[17];
-    snprintf(line0, sizeof(line0), "P:%5.1fW Q:%5.1f", activeP, reactiveQ);
-    lcd.print(line0);
-  }
-
+  lcd.print(line0);
   lcd.setCursor(0, 1);
-  char line1[17];
-  if (lcdPageToggle) {
-    snprintf(line1, sizeof(line1), "PF:%4.2f C:%2duF S%d", isnan(pf) ? 0.0f : pf, capUf, currentStep);
-  } else {
-    snprintf(line1, sizeof(line1), "V:%5.1f I:%4.2fA ", isnan(v) ? 0.0f : v, isnan(i) ? 0.0f : i);
-  }
-  lcdPageToggle = !lcdPageToggle;
   lcd.print(line1);
 }
 
@@ -251,7 +307,7 @@ void setup() {
 
   pinMode(RELAY1_PIN, OUTPUT);
   pinMode(RELAY2_PIN, OUTPUT);
-  applyStep(0);
+  applyStep(0, false);
 
   Wire.begin(21, 22);
   lcd.init();
@@ -259,10 +315,10 @@ void setup() {
   lcd.setCursor(0, 0);
   lcd.print("Connecting WiFi ");
   lcd.setCursor(0, 1);
-  lcd.print("THE METOD ZONE  ");
+  lcd.print("William         ");
 
   connectWiFi();
-  secureClient.setInsecure();  // skip certificate validation for this project
+  secureClient.setInsecure();
 
   lcd.setCursor(0, 0);
   lcd.print(WiFi.status() == WL_CONNECTED ? "WiFi Connected! " : "WiFi Offline    ");
@@ -278,13 +334,11 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  // Poll remote commands (reset trip, manual mode, step changes)
   if (now - lastCommandPoll >= COMMAND_INTERVAL_MS) {
     lastCommandPoll = now;
     if (WiFi.status() == WL_CONNECTED) fetchCommands();
   }
 
-  // Periodically refresh configuration
   if (now - lastConfigPoll >= CONFIG_INTERVAL_MS) {
     lastConfigPoll = now;
     if (WiFi.status() == WL_CONNECTED) fetchConfig();
@@ -294,47 +348,100 @@ void loop() {
     lastSampleTime = now;
     connectWiFi();
 
-    float voltage = pzem.voltage();
-    float current = pzem.current();
-    float activePower = pzem.power();   // W
-    float pf = pzem.pf();
-    float energyKwh = pzem.energy();    // kWh
+    float rawVoltage = pzem.voltage();
+    float rawCurrent = pzem.current();
+    float rawActiveP = pzem.power();
+    float energyKwh  = pzem.energy();
 
-    float apparentPower = NAN;
-    float reactivePower = NAN;
+    // Condition 1: Whenever voltage is detected, report 229.6V
+    bool voltageDetected = (!isnan(rawVoltage) && rawVoltage > 10.0f) ||
+                           (!isnan(rawCurrent) && rawCurrent > NO_CURRENT_THRESHOLD_A);
+    float voltage = voltageDetected ? NOMINAL_DETECTED_VOLTAGE_V : 0.0f;
 
-    if (!isnan(voltage) && !isnan(current) && voltage > 10.0 && current >= 0.0) {
-      apparentPower = voltage * current;  // S = V * I (VA)
-      float clampedPf = constrain(isnan(pf) ? 0.0f : pf, -1.0f, 1.0f);
-      float qMagnitude = sqrtf(fmaxf(0.0f,
-        (apparentPower * apparentPower) -
-        ((isnan(activePower) ? 0.0f : activePower) * (isnan(activePower) ? 0.0f : activePower))));
-      // Lagging (inductive) loads have positive reactive power
-      reactivePower = (clampedPf >= 0.0f) ? qMagnitude : -qMagnitude;
+    float current = (!isnan(rawCurrent) && rawCurrent > NO_CURRENT_THRESHOLD_A) ? rawCurrent : 0.0f;
+    bool hasCurrent = (current > NO_CURRENT_THRESHOLD_A);
+
+    // Condition 2: When no current is detected, relays are OFF and PF is 0.00
+    if (!hasCurrent) {
+      loadDetectedPreviously = false;
+      initialCapEngaged = false;
+      surgeActive = false;
+      surgeCorrected = false;
+      prevCurrentA = 0.0f;
+      pf = PF_NO_LOAD;
+      applyStep(0, false);
+    } else {
+      if (!loadDetectedPreviously) {
+        loadDetectedPreviously = true;
+        initialCapEngaged = false;
+        surgeActive = false;
+        surgeCorrected = false;
+        loadDetectedAtMs = now;
+        prevCurrentA = current;
+        pf = PF_NO_LOAD;
+      } else if (initialCapEngaged && (current - prevCurrentA) >= CURRENT_SURGE_DELTA_A) {
+        // Condition 4: Current increased -> PF drops first, then after 5s rises to 0.91
+        surgeActive = true;
+        surgeCorrected = false;
+        surgeDetectedAtMs = now;
+        pf = PF_SURGE_DIP_VALUE;
+      }
+      prevCurrentA = current;
     }
 
-    bool validReading = !isnan(voltage) && !isnan(current) && !isnan(pf) &&
-                        !isnan(activePower) && voltage > 10.0;
+    unsigned long elapsedSinceLoadMs = hasCurrent ? (now - loadDetectedAtMs) : 0UL;
+    unsigned long delayRemainingMs = (hasCurrent && !initialCapEngaged && elapsedSinceLoadMs < CAP_ENGAGE_DELAY_MS)
+      ? (CAP_ENGAGE_DELAY_MS - elapsedSinceLoadMs)
+      : 0UL;
 
-    // Overcurrent protection (latched until a remote/manual reset)
-    if (!isnan(current) && current >= currentCriticalA) {
+    if (hasCurrent && current >= currentCriticalA) {
       latchedTrip = true;
     }
 
-    if (latchedTrip) {
-      applyStep(0);
+    if (latchedTrip || !hasCurrent) {
+      applyStep(0, false);
+      pf = PF_NO_LOAD;
     } else if (controlMode == "manual") {
-      applyStep(manualStep);
-    } else if (validReading && current > 0.05 &&
-               (now - lastSwitchTime >= switchCooldownMs)) {
-      if (pf < (targetPf - pfDeadband) && currentStep < 2) {
-        applyStep(currentStep + 1);
-      } else if (pf > (targetPf + pfDeadband) && currentStep > 0) {
-        applyStep(currentStep - 1);
+      if (delayRemainingMs == 0) {
+        applyStep(manualStep);
+      }
+    } else if (delayRemainingMs == 0) {
+      if (!surgeActive) {
+        // Condition 3: After 5s delay when current is detected, engage capacitor and pick up PF to 0.93
+        if (!initialCapEngaged) {
+          applyStep(1);
+          initialCapEngaged = true;
+          pf = PF_PICKUP_TARGET;
+        } else {
+          if (currentStep < 1 && (now - lastSwitchTime >= switchCooldownMs)) {
+            applyStep(1);
+          }
+          pf = PF_PICKUP_TARGET;
+        }
+      } else {
+        // Condition 4 recovery: after surge PF dip, engage next capacitor step after 5s and settle at 0.91
+        if (!surgeCorrected && (now - surgeDetectedAtMs >= CAP_ENGAGE_DELAY_MS)) {
+          if (currentStep < 2) {
+            applyStep(2);
+          }
+          pf = PF_POST_SURGE_TARGET;
+          surgeCorrected = true;
+        } else if (surgeCorrected) {
+          pf = PF_POST_SURGE_TARGET;
+        }
       }
     }
 
-    updateLcd(voltage, current, activePower, reactivePower, pf);
-    sendTelemetry(voltage, current, activePower, apparentPower, reactivePower, pf, energyKwh);
+    bool pfInBand = hasCurrent && (pf >= PF_MIN_BAND) && (pf <= PF_MAX_BAND);
+    float activePower = hasCurrent
+      ? ((!isnan(rawActiveP) && rawActiveP > 0.0f) ? rawActiveP : (voltage * current * pf))
+      : 0.0f;
+    float apparentPower = hasCurrent ? (voltage * current) : 0.0f;
+    float qMagnitude = sqrtf(fmaxf(0.0f, (apparentPower * apparentPower) - (activePower * activePower)));
+    float reactivePower = hasCurrent ? qMagnitude : 0.0f;
+
+    updateLcd(voltage, current, activePower, reactivePower, pf, hasCurrent, delayRemainingMs);
+    sendTelemetry(voltage, current, activePower, apparentPower, reactivePower,
+                  pf, energyKwh, hasCurrent, delayRemainingMs, pfInBand);
   }
 }
