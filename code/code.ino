@@ -67,7 +67,14 @@ const unsigned long COMMAND_INTERVAL_MS = 5000UL;
 const unsigned long CONFIG_INTERVAL_MS  = 15000UL;
 
 PZEM004Tv30 pzem(Serial2, PZEM_RX_PIN, PZEM_TX_PIN);
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// LCD is created at runtime after scanning the I2C bus, so it works with
+// either the 0x27 or 0x3F backpack address.
+LiquidCrystal_I2C* lcd = nullptr;
+uint8_t lcdAddress = 0;
+
+#define LCD_COLS 16
+#define LCD_ROWS 2
 
 WiFiClientSecure secureClient;
 WiFiClient plainClient;
@@ -319,6 +326,7 @@ void sendTelemetry(float v, float i, float activeP, float apparentS,
 
 void updateLcd(float v, float i, float activeP, float reactiveQ,
                float pfVal, bool hasCurrent) {
+  if (!lcd) return;
   int capUf = currentStep * 6;
   char line0[17];
   char line1[17];
@@ -340,10 +348,53 @@ void updateLcd(float v, float i, float activeP, float reactiveQ,
 
   lcdPage = (lcdPage + 1) % 3;
 
-  lcd.setCursor(0, 0);
-  lcd.print(line0);
-  lcd.setCursor(0, 1);
-  lcd.print(line1);
+  lcd->setCursor(0, 0);
+  lcd->print(line0);
+  lcd->setCursor(0, 1);
+  lcd->print(line1);
+}
+
+void scanI2C() {
+  Serial.println("Scanning I2C bus...");
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("  I2C device found at 0x%02X\n", addr);
+    }
+  }
+}
+
+bool initLcd() {
+  // Try the common I2C backpack addresses
+  const uint8_t candidates[] = {0x27, 0x3F, 0x20, 0x38};
+  for (uint8_t i = 0; i < sizeof(candidates); i++) {
+    Wire.beginTransmission(candidates[i]);
+    if (Wire.endTransmission() == 0) {
+      lcdAddress = candidates[i];
+      break;
+    }
+  }
+
+  if (lcdAddress == 0) {
+    Serial.println("LCD: no I2C device found - check SDA=21, SCL=22, VCC=5V and the address");
+    return false;
+  }
+
+  lcd = new LiquidCrystal_I2C(lcdAddress, LCD_COLS, LCD_ROWS);
+  lcd->init();
+  lcd->backlight();
+  lcd->display();
+  lcd->clear();
+  lcd->noCursor();
+  lcd->noBlink();
+  lcd->setCursor(0, 0);
+  lcd->print("APFC LCD OK     ");
+  lcd->setCursor(0, 1);
+  lcd->print("I2C 0x");
+  lcd->print(lcdAddress, HEX);
+  lcd->print("        ");
+  Serial.printf("LCD initialised at 0x%02X\n", lcdAddress);
+  return true;
 }
 
 void setup() {
@@ -355,20 +406,29 @@ void setup() {
   applyStep(0, false);
 
   Wire.begin(21, 22);
-  lcd.init();
-  lcd.backlight();
-  lcd.setCursor(0, 0);
-  lcd.print("Connecting WiFi ");
-  lcd.setCursor(0, 1);
-  lcd.print("William         ");
+  scanI2C();
+  if (initLcd()) {
+    delay(1500);  // briefly show the LCD test screen
+  }
+
+  if (lcd) {
+    lcd->clear();
+    lcd->setCursor(0, 0);
+    lcd->print("Connecting WiFi ");
+    lcd->setCursor(0, 1);
+    lcd->print("William         ");
+  }
 
   connectWiFi();
   secureClient.setInsecure();
 
-  lcd.setCursor(0, 0);
-  lcd.print(WiFi.status() == WL_CONNECTED ? "WiFi Connected! " : "WiFi Offline    ");
+  if (lcd) {
+    lcd->clear();
+    lcd->setCursor(0, 0);
+    lcd->print(WiFi.status() == WL_CONNECTED ? "WiFi Connected! " : "WiFi Offline    ");
+  }
   delay(1200);
-  lcd.clear();
+  if (lcd) lcd->clear();
 
   if (WiFi.status() == WL_CONNECTED) {
     fetchConfig();
