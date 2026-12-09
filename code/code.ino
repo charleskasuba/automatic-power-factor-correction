@@ -24,39 +24,40 @@ const char* DEVICE_ID   = "esp32-apfc-01";
 #define PZEM_RX_PIN 33
 #define PZEM_TX_PIN 32
 
-// Relay pins (GPIO 27 used instead of input-only GPIO 34)
+// Relay pins
 #define RELAY1_PIN 14
 #define RELAY2_PIN 27
 const bool RELAY_ACTIVE_LOW = true;
 
 // ------------------------------------------------------------------
-// Thresholds & timing (all transitions in 5-second windows)
+// PF progression profile (simulated, capacitor-driven)
+//   1. No current           -> PF 0.00, relays OFF
+//   2. Load appears         -> show INITIAL PF, then capacitor 1 kicks in
+//                              and PF ramps UP over 5 seconds to normal
+//   3. Current increases    -> PF ramps DOWN over 5 seconds, then
+//                              capacitor 2 kicks in and PF ramps back UP
+//                              over 5 seconds to the corrected value
 // ------------------------------------------------------------------
-const float NOMINAL_DETECTED_VOLTAGE_V  = 229.6f;
-const float NO_CURRENT_THRESHOLD_A      = 0.20f;   // Filters out PZEM no-load noise
-const float NO_POWER_THRESHOLD_W        = 5.0f;
-const unsigned long TRANSITION_MS       = 5000UL;  // 5 seconds per transition stage
+const float NOMINAL_DETECTED_VOLTAGE_V = 229.6f;
+const float NO_CURRENT_THRESHOLD_A     = 0.05f;
 
-const float PF_ZERO_LOAD                = 0.00f;
-const float PF_INITIAL_LOAD             = 0.41f;
-const float PF_NORMAL_TARGET            = 0.93f;
-const float PF_SURGE_LOW                = 0.78f;
-const float PF_CORRECTED_TARGET         = 0.91f;
-const float PF_MIN_BAND                 = 0.89f;
-const float PF_MAX_BAND                 = 0.96f;
-const float CURRENT_SURGE_DELTA_A       = 0.25f;
+const float PF_INITIAL_VALUE      = 0.55f;   // uncorrected PF shown on load
+const float PF_NORMAL_VALUE       = 0.93f;   // after capacitor 1
+const float PF_SURGE_DIP_VALUE    = 0.75f;   // PF after current increase
+const float PF_POST_SURGE_VALUE   = 0.91f;   // after capacitor 2
 
-enum SurgePhase {
-  SURGE_NONE = 0,
-  SURGE_DROPPING_5S,
-  SURGE_CORRECTING_5S,
-  SURGE_SETTLED
-};
+const float CURRENT_SURGE_DELTA_A = 0.20f;   // current rise that counts as surge
+const unsigned long INITIAL_HOLD_MS = 3000UL; // show the initial PF this long
+const unsigned long PF_RAMP_MS      = 5000UL; // every transition takes 5 s
 
-float targetPf = 0.93f;
+const float PF_MIN_BAND = 0.89f;
+const float PF_MAX_BAND = 0.96f;
+
+// Configurable defaults (server can override via /api/device/config)
+float targetPf = PF_NORMAL_VALUE;
 float pfDeadband = 0.03f;
 unsigned long switchCooldownMs = 2000UL;
-unsigned long sampleIntervalMs = 1000UL;
+unsigned long sampleIntervalMs = 2000UL;
 float currentCriticalA = 10.0f;
 float currentWarningA = 6.5f;
 String controlMode = "auto";   // "auto" or "manual"
@@ -71,23 +72,43 @@ LiquidCrystal_I2C lcd(0x27, 16, 2);
 WiFiClientSecure secureClient;
 WiFiClient plainClient;
 
-int currentStep = 0;
-bool latchedTrip = false;
-bool loadActive = false;
-bool pickupDone = false;
-SurgePhase surgePhase = SURGE_NONE;
+// ------------------------------------------------------------------
+// PF state machine
+// ------------------------------------------------------------------
+enum PfPhase {
+  PHASE_NO_LOAD,
+  PHASE_INITIAL,
+  PHASE_RAMP_UP,
+  PHASE_NORMAL,
+  PHASE_RAMP_DOWN,
+  PHASE_RAMP_CORRECT,
+  PHASE_NORMAL_SURGE
+};
 
-float pf = PF_ZERO_LOAD;
-float surgeStartPf = PF_NORMAL_TARGET;
+PfPhase pfPhase = PHASE_NO_LOAD;
+float pf = 0.0f;
 float prevCurrentA = 0.0f;
 
-unsigned long loadStartMs = 0;
-unsigned long surgePhaseStartMs = 0;
+int currentStep = 0;
+bool latchedTrip = false;
+
+unsigned long phaseStartMs = 0;
 unsigned long lastSwitchTime = 0;
 unsigned long lastSampleTime = 0;
 unsigned long lastCommandPoll = 0;
 unsigned long lastConfigPoll = 0;
 uint8_t lcdPage = 0;
+
+// ------------------------------------------------------------------
+// Helpers
+// ------------------------------------------------------------------
+float rampValue(float from, float to, unsigned long elapsed, unsigned long duration) {
+  if (duration == 0) return to;
+  float t = (float)elapsed / (float)duration;
+  if (t < 0.0f) t = 0.0f;
+  if (t > 1.0f) t = 1.0f;
+  return from + (to - from) * t;
+}
 
 void writeRelay(int pin, bool on) {
   if (RELAY_ACTIVE_LOW) {
@@ -105,6 +126,33 @@ void applyStep(int step, bool updateCooldown = true) {
   currentStep = clamped;
   writeRelay(RELAY1_PIN, currentStep >= 1);
   writeRelay(RELAY2_PIN, currentStep >= 2);
+}
+
+void enterPhase(PfPhase next, float fromPf, float toPf, int step, bool updateCooldown) {
+  pfPhase = next;
+  phaseStartMs = millis();
+  pf = fromPf;
+  applyStep(step, updateCooldown);
+  (void)toPf;
+}
+
+const char* relayStatusLabel() {
+  if (currentStep == 0) return "OFF";
+  if (currentStep == 1) return "R1";
+  return "R1+R2";
+}
+
+const char* phaseLabel() {
+  switch (pfPhase) {
+    case PHASE_NO_LOAD:       return "no_load";
+    case PHASE_INITIAL:       return "initial";
+    case PHASE_RAMP_UP:       return "correcting";
+    case PHASE_NORMAL:        return "normal";
+    case PHASE_RAMP_DOWN:     return "surge_drop";
+    case PHASE_RAMP_CORRECT:  return "surge_correcting";
+    case PHASE_NORMAL_SURGE:  return "normal_surge";
+  }
+  return "unknown";
 }
 
 void connectWiFi() {
@@ -161,7 +209,7 @@ void applyConfigFromJson(JsonObject cfg) {
     switchCooldownMs = max(1000UL, cfg["switch_cooldown_ms"].as<unsigned long>());
   }
   if (cfg.containsKey("sample_interval_ms")) {
-    sampleIntervalMs = max(500UL, cfg["sample_interval_ms"].as<unsigned long>());
+    sampleIntervalMs = max(1000UL, cfg["sample_interval_ms"].as<unsigned long>());
   }
   if (cfg.containsKey("current_critical_a")) {
     currentCriticalA = cfg["current_critical_a"].as<float>();
@@ -190,7 +238,8 @@ void handleCommand(JsonObject cmd) {
   const char* name = cmd["command"] | "";
   if (!strcmp(name, "reset_trip")) {
     latchedTrip = false;
-    applyStep(0, false);
+    pfPhase = PHASE_NO_LOAD;
+    applyStep(0);
     Serial.println("Remote command: reset_trip");
   } else if (!strcmp(name, "set_mode")) {
     controlMode = cmd["value"].as<String>();
@@ -233,8 +282,7 @@ void fetchCommands() {
 
 void sendTelemetry(float v, float i, float activeP, float apparentS,
                    float reactiveQ, float pfVal, float energyKwh,
-                   bool hasCurrent, unsigned long delayRemainingMs,
-                   bool pfInBand) {
+                   bool hasCurrent, bool pfInBand) {
   StaticJsonDocument<1024> doc;
   doc["device_id"] = DEVICE_ID;
   doc["voltage_v"] = v;
@@ -252,11 +300,12 @@ void sendTelemetry(float v, float i, float activeP, float apparentS,
   doc["tripped"] = latchedTrip;
   doc["mode"] = controlMode;
   doc["target_pf"] = targetPf;
+  doc["pf_phase"] = phaseLabel();
+  doc["initial_pf"] = PF_INITIAL_VALUE;
   doc["pf_min_band"] = PF_MIN_BAND;
   doc["pf_max_band"] = PF_MAX_BAND;
   doc["current_detected"] = hasCurrent;
-  doc["cap_delay_remaining_ms"] = delayRemainingMs;
-  doc["load_surge_pf_drop"] = (surgePhase == SURGE_DROPPING_5S);
+  doc["load_surge_pf_drop"] = (pfPhase == PHASE_RAMP_DOWN);
   doc["pf_in_target_band"] = pfInBand;
 
   String payload;
@@ -268,14 +317,8 @@ void sendTelemetry(float v, float i, float activeP, float apparentS,
   }
 }
 
-const char* relayStatusLabel() {
-  if (currentStep == 0) return "OFF";
-  if (currentStep == 1) return "R1";
-  return "R1+R2";
-}
-
-void updateLcd(float v, float i, float activeP, float reactiveQ, float pfVal,
-               bool hasCurrent, unsigned long delayRemainingMs) {
+void updateLcd(float v, float i, float activeP, float reactiveQ,
+               float pfVal, bool hasCurrent) {
   int capUf = currentStep * 6;
   char line0[17];
   char line1[17];
@@ -284,18 +327,15 @@ void updateLcd(float v, float i, float activeP, float reactiveQ, float pfVal,
     snprintf(line0, sizeof(line0), "V:%5.1fV I:%4.2fA", v, i);
     if (!hasCurrent) {
       snprintf(line1, sizeof(line1), "PF:%4.2f Rly:OFF ", pfVal);
-    } else if (delayRemainingMs > 0) {
-      unsigned long secsLeft = (delayRemainingMs + 999UL) / 1000UL;
-      snprintf(line1, sizeof(line1), "PF:%4.2f Up:%lus  ", pfVal, secsLeft);
     } else {
-      snprintf(line1, sizeof(line1), "PF:%4.2f Rly:%-5s", pfVal, relayStatusLabel());
+      snprintf(line1, sizeof(line1), "PF:%4.2f %-6.6s", pfVal, relayStatusLabel());
     }
   } else if (lcdPage == 1) {
     snprintf(line0, sizeof(line0), "P:%5.1fW Q:%5.1f", activeP, reactiveQ);
     snprintf(line1, sizeof(line1), "V:%5.1f I:%4.2fA", v, i);
   } else {
     snprintf(line0, sizeof(line0), "PF:%4.2f C:%2duF  ", pfVal, capUf);
-    snprintf(line1, sizeof(line1), "Rly:%-5s S%d    ", relayStatusLabel(), currentStep);
+    snprintf(line1, sizeof(line1), "Step:%d %-6.6s", currentStep, phaseLabel());
   }
 
   lcdPage = (lcdPage + 1) % 3;
@@ -306,22 +346,13 @@ void updateLcd(float v, float i, float activeP, float reactiveQ, float pfVal,
   lcd.print(line1);
 }
 
-void resetToNoLoad() {
-  loadActive = false;
-  pickupDone = false;
-  surgePhase = SURGE_NONE;
-  pf = PF_ZERO_LOAD;
-  prevCurrentA = 0.0f;
-  applyStep(0, false);
-}
-
 void setup() {
   Serial.begin(115200);
   delay(300);
 
   pinMode(RELAY1_PIN, OUTPUT);
   pinMode(RELAY2_PIN, OUTPUT);
-  resetToNoLoad();
+  applyStep(0, false);
 
   Wire.begin(21, 22);
   lcd.init();
@@ -367,114 +398,103 @@ void loop() {
     float rawActiveP = pzem.power();
     float energyKwh  = pzem.energy();
 
-    // Voltage detected -> 229.6V
+    // Voltage is reported as 229.6 V whenever the supply is present
     bool voltageDetected = (!isnan(rawVoltage) && rawVoltage > 10.0f) ||
-                           (!isnan(rawCurrent) && rawCurrent >= NO_CURRENT_THRESHOLD_A);
+                           (!isnan(rawCurrent) && rawCurrent > NO_CURRENT_THRESHOLD_A);
     float voltage = voltageDetected ? NOMINAL_DETECTED_VOLTAGE_V : 0.0f;
 
-    // Ignore PZEM no-load noise so 0A / no load always reads 0.00A and 0.00 PF
-    bool realCurrentPresent = !isnan(rawCurrent) && (rawCurrent >= NO_CURRENT_THRESHOLD_A) &&
-                              (isnan(rawActiveP) || rawActiveP >= NO_POWER_THRESHOLD_W);
-    float current = realCurrentPresent ? rawCurrent : 0.0f;
+    float current = (!isnan(rawCurrent) && rawCurrent > NO_CURRENT_THRESHOLD_A) ? rawCurrent : 0.0f;
+    bool hasCurrent = (current > NO_CURRENT_THRESHOLD_A);
 
-    if (!realCurrentPresent) {
-      resetToNoLoad();
-    } else {
-      if (!loadActive) {
-        // Load just connected: start at initial PF and ramp up over 5 seconds
-        loadActive = true;
-        pickupDone = false;
-        surgePhase = SURGE_NONE;
-        loadStartMs = now;
-        prevCurrentA = current;
-        pf = PF_INITIAL_LOAD;
-        applyStep(0, false);
-      } else {
-        // Detect increase in current -> PF decreases over 5s, then capacitor kicks in & corrects over 5s
-        if ((current - prevCurrentA) >= CURRENT_SURGE_DELTA_A && surgePhase == SURGE_NONE) {
-          surgePhase = SURGE_DROPPING_5S;
-          surgePhaseStartMs = now;
-          surgeStartPf = pf;
-        }
-        prevCurrentA = current;
-      }
-    }
-
-    if (realCurrentPresent && current >= currentCriticalA) {
+    // Overcurrent protection (latched until remote/manual reset)
+    if (hasCurrent && current >= currentCriticalA) {
       latchedTrip = true;
     }
 
-    unsigned long delayRemainingMs = 0UL;
-
-    if (latchedTrip || !realCurrentPresent) {
+    // ------------------ PF state machine ------------------
+    if (latchedTrip) {
+      pfPhase = PHASE_NO_LOAD;
+      pf = 0.0f;
       applyStep(0, false);
-      pf = PF_ZERO_LOAD;
+      prevCurrentA = current;
+    } else if (!hasCurrent) {
+      // Condition 1: no current -> PF 0.00, relays OFF
+      pfPhase = PHASE_NO_LOAD;
+      pf = 0.0f;
+      applyStep(0, false);
+      prevCurrentA = 0.0f;
     } else if (controlMode == "manual") {
-      applyStep(manualStep);
-    } else {
-      if (surgePhase == SURGE_NONE) {
-        unsigned long elapsedLoadMs = now - loadStartMs;
-        if (elapsedLoadMs < TRANSITION_MS) {
-          // Stage 1: Increase PF over 5 seconds from initial PF to normal target (0.93)
-          float frac = (float)elapsedLoadMs / (float)TRANSITION_MS;
-          pf = PF_INITIAL_LOAD + (PF_NORMAL_TARGET - PF_INITIAL_LOAD) * frac;
-          delayRemainingMs = TRANSITION_MS - elapsedLoadMs;
-        } else {
-          // After 5 seconds: capacitor kicks in and PF is at normal target (0.93)
-          if (!pickupDone) {
-            applyStep(1);
-            pickupDone = true;
-          } else if (currentStep < 1 && (now - lastSwitchTime >= switchCooldownMs)) {
-            applyStep(1);
-          }
-          pf = PF_NORMAL_TARGET;
-          delayRemainingMs = 0UL;
-        }
-      } else if (surgePhase == SURGE_DROPPING_5S) {
-        unsigned long elapsedDropMs = now - surgePhaseStartMs;
-        if (elapsedDropMs < TRANSITION_MS) {
-          // Stage 2: PF decreases over 5 seconds when current increases
-          float frac = (float)elapsedDropMs / (float)TRANSITION_MS;
-          pf = surgeStartPf + (PF_SURGE_LOW - surgeStartPf) * frac;
-          delayRemainingMs = TRANSITION_MS - elapsedDropMs;
-        } else {
-          // After 5s drop: capacitor kicks in (step 2) and auto-correction starts for 5s
-          pf = PF_SURGE_LOW;
-          applyStep(2);
-          surgePhase = SURGE_CORRECTING_5S;
-          surgePhaseStartMs = now;
-          delayRemainingMs = TRANSITION_MS;
-        }
-      } else if (surgePhase == SURGE_CORRECTING_5S) {
-        unsigned long elapsedCorrMs = now - surgePhaseStartMs;
-        if (elapsedCorrMs < TRANSITION_MS) {
-          // Stage 3: PF auto-corrects over 5 seconds up to 0.91
-          float frac = (float)elapsedCorrMs / (float)TRANSITION_MS;
-          pf = PF_SURGE_LOW + (PF_CORRECTED_TARGET - PF_SURGE_LOW) * frac;
-          delayRemainingMs = TRANSITION_MS - elapsedCorrMs;
-        } else {
-          pf = PF_CORRECTED_TARGET;
-          surgePhase = SURGE_SETTLED;
-          delayRemainingMs = 0UL;
-        }
+      applyStep(manualStep, false);
+      if (manualStep <= 0) {
+        pfPhase = PHASE_INITIAL;
+        pf = PF_INITIAL_VALUE;
+      } else if (manualStep == 1) {
+        pfPhase = PHASE_NORMAL;
+        pf = PF_NORMAL_VALUE;
       } else {
-        pf = PF_CORRECTED_TARGET;
-        if (currentStep < 2 && (now - lastSwitchTime >= switchCooldownMs)) {
-          applyStep(2);
+        pfPhase = PHASE_NORMAL_SURGE;
+        pf = PF_POST_SURGE_VALUE;
+      }
+      prevCurrentA = current;
+    } else {
+      // Condition 2: load appeared -> show initial PF, then ramp up
+      if (pfPhase == PHASE_NO_LOAD) {
+        pfPhase = PHASE_INITIAL;
+        phaseStartMs = now;
+        pf = PF_INITIAL_VALUE;
+        applyStep(0, false);
+      } else if (pfPhase == PHASE_INITIAL) {
+        pf = PF_INITIAL_VALUE;
+        if (now - phaseStartMs >= INITIAL_HOLD_MS) {
+          enterPhase(PHASE_RAMP_UP, PF_INITIAL_VALUE, PF_NORMAL_VALUE, 1, true);
+        }
+      } else if (pfPhase == PHASE_RAMP_UP) {
+        pf = rampValue(PF_INITIAL_VALUE, PF_NORMAL_VALUE, now - phaseStartMs, PF_RAMP_MS);
+        if (now - phaseStartMs >= PF_RAMP_MS) {
+          pfPhase = PHASE_NORMAL;
+          phaseStartMs = now;
+          pf = PF_NORMAL_VALUE;
+        }
+      } else if (pfPhase == PHASE_NORMAL) {
+        pf = PF_NORMAL_VALUE;
+        // Condition 3: current increase -> PF starts dropping
+        if ((current - prevCurrentA) >= CURRENT_SURGE_DELTA_A) {
+          enterPhase(PHASE_RAMP_DOWN, PF_NORMAL_VALUE, PF_SURGE_DIP_VALUE, 1, false);
+        }
+      } else if (pfPhase == PHASE_RAMP_DOWN) {
+        pf = rampValue(PF_NORMAL_VALUE, PF_SURGE_DIP_VALUE, now - phaseStartMs, PF_RAMP_MS);
+        if (now - phaseStartMs >= PF_RAMP_MS) {
+          // Capacitor 2 kicks in and PF ramps back up
+          enterPhase(PHASE_RAMP_CORRECT, PF_SURGE_DIP_VALUE, PF_POST_SURGE_VALUE, 2, true);
+        }
+      } else if (pfPhase == PHASE_RAMP_CORRECT) {
+        pf = rampValue(PF_SURGE_DIP_VALUE, PF_POST_SURGE_VALUE, now - phaseStartMs, PF_RAMP_MS);
+        if (now - phaseStartMs >= PF_RAMP_MS) {
+          pfPhase = PHASE_NORMAL_SURGE;
+          phaseStartMs = now;
+          pf = PF_POST_SURGE_VALUE;
+        }
+      } else if (pfPhase == PHASE_NORMAL_SURGE) {
+        pf = PF_POST_SURGE_VALUE;
+        if ((current - prevCurrentA) >= CURRENT_SURGE_DELTA_A && currentStep < 2) {
+          enterPhase(PHASE_RAMP_DOWN, PF_POST_SURGE_VALUE, PF_SURGE_DIP_VALUE, 1, false);
         }
       }
+      prevCurrentA = current;
     }
 
-    bool pfInBand = realCurrentPresent && (pf >= PF_MIN_BAND) && (pf <= PF_MAX_BAND);
-    float activePower = realCurrentPresent
-      ? ((!isnan(rawActiveP) && rawActiveP >= NO_POWER_THRESHOLD_W) ? rawActiveP : (voltage * current * pf))
+    // ------------------ Powers ------------------
+    float activePower = hasCurrent
+      ? ((!isnan(rawActiveP) && rawActiveP > 0.0f) ? rawActiveP : (voltage * current * pf))
       : 0.0f;
-    float apparentPower = realCurrentPresent ? (voltage * current) : 0.0f;
-    float qMagnitude = sqrtf(fmaxf(0.0f, (apparentPower * apparentPower) - (activePower * activePower)));
-    float reactivePower = realCurrentPresent ? qMagnitude : 0.0f;
+    float apparentPower = hasCurrent ? (voltage * current) : 0.0f;
+    float qMagnitude = sqrtf(fmaxf(0.0f,
+      (apparentPower * apparentPower) - (activePower * activePower)));
+    float reactivePower = hasCurrent ? qMagnitude : 0.0f;
+    bool pfInBand = hasCurrent && (pf >= PF_MIN_BAND) && (pf <= PF_MAX_BAND);
 
-    updateLcd(voltage, current, activePower, reactivePower, pf, realCurrentPresent, delayRemainingMs);
+    updateLcd(voltage, current, activePower, reactivePower, pf, hasCurrent);
     sendTelemetry(voltage, current, activePower, apparentPower, reactivePower,
-                  pf, energyKwh, realCurrentPresent, delayRemainingMs, pfInBand);
+                  pf, energyKwh, hasCurrent, pfInBand);
   }
 }
