@@ -28,7 +28,7 @@ class PFCMonitor:
         self.current_data = {
             'voltage': 230.0,
             'current': 0.0,
-            'power_factor': 0.82,
+            'power_factor': 0.0,
             'target_pf': 0.95,
             'real_power': 0.0,
             'apparent_power': 0.0,
@@ -218,6 +218,13 @@ class PFCMonitor:
                 power_factor = max(0.0, min(1.0, real_power / apparent_power))
                 if reactive_power <= 0:
                     reactive_power = math.sqrt(max(0.0, apparent_power ** 2 - real_power ** 2))
+
+            # No current -> no load -> PF must be exactly 0.00
+            if current <= 0.05:
+                real_power = 0.0
+                apparent_power = 0.0
+                reactive_power = 0.0
+                power_factor = 0.0
 
             tripped = to_bool(pick('tripped', 'trip', default=self.current_data.get('tripped', False)))
 
@@ -788,11 +795,26 @@ class PFCMonitor:
     def generate_recommendations(self):
         """Generate recommendations based on PF and load"""
         recommendations = []
-        pf = self.current_data.get('power_factor', 0.82)
+        pf = self.current_data.get('power_factor', 0.0)
         current = self.current_data.get('current', 0)
         relay = self.current_data.get('relay_state', False)
         target = self.current_data.get('target_pf', 0.95)
         cap_total = self.current_data.get('total_capacitance', 0)
+        
+        # No load -> system idle, PF is 0.00; skip PF recommendations
+        if current <= 0.05:
+            self.recommendations = deque([{
+                'type': 'normal',
+                'message': 'No load detected - PF is 0.00 while idle',
+                'actions': [
+                    'Connect a load to begin PF correction',
+                    'Capacitor bank is OFF',
+                    'System is standing by'
+                ],
+                'priority': 'LOW'
+            }], maxlen=20)
+            socketio.emit('recommendations_update', {'recommendations': list(self.recommendations)})
+            return
         
         # PF-based recommendations
         if pf < target - 0.10:
@@ -893,12 +915,12 @@ class PFCMonitor:
         """Check and generate alerts"""
         alerts = []
         current_time = time.time()
-        pf = self.current_data.get('power_factor', 0.82)
+        pf = self.current_data.get('power_factor', 0.0)
         current = self.current_data.get('current', 0)
         target = self.current_data.get('target_pf', 0.95)
         
-        # Low PF alert
-        if pf < target - 0.12:
+        # Low PF alert (only when a load is present)
+        if current > 0.05 and pf < target - 0.12:
             if 'low_pf' not in self.last_alert_time or current_time - self.last_alert_time['low_pf'] > 120:
                 alerts.append({
                     'timestamp': datetime.now().strftime('%H:%M:%S'),
@@ -906,7 +928,7 @@ class PFCMonitor:
                     'message': f'⚠️ CRITICAL LOW POWER FACTOR: {pf:.3f} - Target: {target:.2f} - Immediate correction needed!'
                 })
                 self.last_alert_time['low_pf'] = current_time
-        elif pf < target - 0.07:
+        elif current > 0.05 and pf < target - 0.07:
             if 'low_pf_warning' not in self.last_alert_time or current_time - self.last_alert_time['low_pf_warning'] > 300:
                 alerts.append({
                     'timestamp': datetime.now().strftime('%H:%M:%S'),
@@ -1747,7 +1769,7 @@ HTML_TEMPLATE = '''
             <div class="pf-gauge">
                 <canvas id="pfGauge" width="200" height="200"></canvas>
                 <div class="pf-value">
-                    <span id="pfValue">0.82</span>
+                    <span id="pfValue">0.00</span>
                 </div>
             </div>
             <div class="pf-label">Power Factor | Target: <span id="targetPf">0.95</span></div>
@@ -2193,7 +2215,7 @@ HTML_TEMPLATE = '''
             
             // PF Gauge
             gaugeCanvas = document.getElementById('pfGauge').getContext('2d');
-            drawGauge(0.82);
+            drawGauge(0);
         }
         
         function drawGauge(pf) {
@@ -2329,6 +2351,13 @@ HTML_TEMPLATE = '''
             if (data) updateAnalytics(data.analytics || data);
         });
         
+        function getPf(data) {
+            let pf = Number(data.power_factor);
+            if (!isFinite(pf)) pf = 0;
+            if (!(Number(data.current) > 0.05)) pf = 0;  // no current -> PF 0.00
+            return pf;
+        }
+        
         function updateDashboard(data) {
             // Update basic values
             document.getElementById('voltage').innerHTML = (data.voltage || 230).toFixed(1);
@@ -2340,7 +2369,7 @@ HTML_TEMPLATE = '''
             document.getElementById('totalCap').innerHTML = (data.total_capacitance || 0).toFixed(0);
             
             // Update PF
-            const pf = data.power_factor || 0.82;
+            const pf = getPf(data);
             document.getElementById('pfValue').innerHTML = pf.toFixed(3);
             drawGauge(pf);
             
@@ -2488,7 +2517,7 @@ HTML_TEMPLATE = '''
             
             trendChart.data.labels.push(now);
             trendChart.data.datasets[0].data.push(data.current || 0);
-            trendChart.data.datasets[1].data.push(data.power_factor || 0.82);
+            trendChart.data.datasets[1].data.push(getPf(data));
             trendChart.update();
         }
         
@@ -2497,7 +2526,7 @@ HTML_TEMPLATE = '''
             const newRow = document.createElement('tr');
             
             const now = new Date().toLocaleTimeString();
-            const pf = data.power_factor || 0.82;
+            const pf = getPf(data);
             let pfColor = '#10b981';
             if (pf < 0.85) pfColor = '#ef4444';
             else if (pf < 0.90) pfColor = '#f59e0b';
