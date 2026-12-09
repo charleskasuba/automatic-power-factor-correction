@@ -2041,8 +2041,15 @@ HTML_TEMPLATE = '''
     </div>
     
     <script>
-        // Socket.IO connection
-        const socket = io();
+        // Socket.IO connection (polling is the most stable transport with gthread)
+        const socket = io({
+            transports: ['polling'],
+            reconnection: true,
+            reconnectionAttempts: Infinity,
+            reconnectionDelay: 1000,
+            reconnectionDelayMax: 5000,
+            timeout: 20000
+        });
         
         // Chart variables
         let trendChart, powerChart, gaugeCanvas, loadProfileChart;
@@ -2207,18 +2214,69 @@ HTML_TEMPLATE = '''
         // Current data storage
         let currentData = {};
         
-        // Socket event listeners
+        // Socket event listeners (debounced + HTTP polling fallback)
+        let disconnectTimer = null;
+        let fallbackTimer = null;
+        
+        function setConnectionBadge(connected) {
+            const el = document.getElementById('connectionStatus');
+            if (!el) return;
+            if (connected) {
+                el.innerHTML = '<i class="fas fa-circle"></i> Connected';
+                el.classList.add('online');
+                el.classList.remove('warning');
+            } else {
+                el.innerHTML = '<i class="fas fa-circle"></i> Reconnecting...';
+                el.classList.remove('online');
+                el.classList.add('warning');
+            }
+        }
+        
+        function startFallbackPolling() {
+            if (fallbackTimer) return;
+            fallbackTimer = setInterval(function() {
+                fetch('/api/current-data').then(r => r.json())
+                    .then(d => { if (d.success && d.data) updateDashboard(d.data); })
+                    .catch(() => {});
+                fetch('/api/analytics').then(r => r.json())
+                    .then(d => { if (d.success && d.analytics) updateAnalytics(d.analytics); })
+                    .catch(() => {});
+                loadDeviceStatus();
+            }, 3000);
+        }
+        
+        function stopFallbackPolling() {
+            if (fallbackTimer) {
+                clearInterval(fallbackTimer);
+                fallbackTimer = null;
+            }
+        }
+        
         socket.on('connect', function() {
             console.log('Connected to server');
-            document.getElementById('connectionStatus').innerHTML = '<i class="fas fa-circle"></i> Connected';
-            document.getElementById('connectionStatus').classList.add('online');
+            if (disconnectTimer) { clearTimeout(disconnectTimer); disconnectTimer = null; }
+            setConnectionBadge(true);
+            stopFallbackPolling();
         });
         
         socket.on('disconnect', function() {
             console.log('Disconnected from server');
-            document.getElementById('connectionStatus').innerHTML = '<i class="fas fa-circle"></i> Disconnected';
-            document.getElementById('connectionStatus').classList.remove('online');
-            document.getElementById('connectionStatus').classList.add('warning');
+            if (disconnectTimer) clearTimeout(disconnectTimer);
+            disconnectTimer = setTimeout(function() {
+                setConnectionBadge(false);
+                startFallbackPolling();
+                disconnectTimer = null;
+            }, 4000);
+        });
+        
+        socket.on('connect_error', function() {
+            if (!socket.connected && !disconnectTimer) {
+                disconnectTimer = setTimeout(function() {
+                    setConnectionBadge(false);
+                    startFallbackPolling();
+                    disconnectTimer = null;
+                }, 4000);
+            }
         });
         
         socket.on('data_update', function(data) {
