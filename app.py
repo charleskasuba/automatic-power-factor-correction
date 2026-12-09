@@ -45,6 +45,9 @@ class PFCMonitor:
             'pf_quality': 'POOR',
             'health_status': 'Healthy',
             'tripped': False,
+            'initial_pf': 0.0,
+            'pf_phase': '',
+            'initial_pf_time': '',
             'timestamp': ''
         }
         
@@ -124,6 +127,8 @@ class PFCMonitor:
         self.pending_commands = []
         self.command_seq = 0
         self.command_log = deque(maxlen=50)
+        self.last_initial_pf = 0.0
+        self.initial_pf_time = ''
         
     def update_from_dict(self, d):
         """Process a data dict (from ESP32 POST or other source)"""
@@ -216,12 +221,26 @@ class PFCMonitor:
 
             tripped = to_bool(pick('tripped', 'trip', default=self.current_data.get('tripped', False)))
 
+            initial_pf_val = pick('initial_pf', 'initialPF',
+                                  default=self.current_data.get('initial_pf', 0.0))
+            pf_phase_val = pick('pf_phase', 'phase',
+                                default=self.current_data.get('pf_phase', ''))
+
+            # Remember the PF at the moment load appears (no-load -> load)
+            previous_current = float(self.current_data.get('current', 0) or 0)
+            if previous_current <= 0.05 and current > 0.05:
+                self.last_initial_pf = power_factor
+                self.initial_pf_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
             # Track device connectivity
             self.device_last_seen = time.time()
             self.telemetry_count += 1
 
             self.current_data['device_id'] = self.device_id
             self.current_data['target_pf'] = self.device_config['target_pf']
+            self.current_data['initial_pf'] = float(initial_pf_val or self.last_initial_pf or 0.0)
+            self.current_data['pf_phase'] = str(pf_phase_val or '')
+            self.current_data['initial_pf_time'] = self.initial_pf_time
             self.current_data['voltage'] = voltage
             self.current_data['current'] = current
             self.current_data['power_factor'] = power_factor
@@ -1953,6 +1972,20 @@ HTML_TEMPLATE = '''
                     <button class="btn-primary" id="resetTripBtn" style="flex: 1; background: #ef4444;">Reset Trip</button>
                 </div>
             </div>
+            
+            <div class="chart-container">
+                <div class="chart-title">
+                    <i class="fas fa-arrow-trend-up"></i> Power Factor Progression
+                </div>
+                <div class="kpi-row"><span class="kpi-label">Initial PF (on load)</span><span class="kpi-value" id="initialPf" style="color: #f59e0b;">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Current PF</span><span class="kpi-value" id="progCurrentPf">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Phase</span><span class="kpi-value" id="pfPhaseText">--</span></div>
+                <div class="kpi-row"><span class="kpi-label">Target PF</span><span class="kpi-value" id="progTargetPf">0.95</span></div>
+                <div class="kpi-row"><span class="kpi-label">Initial PF Captured</span><span class="kpi-value" id="initialPfTime" style="font-size: 0.72rem;">--</span></div>
+                <div class="progress" style="margin-top: 0.75rem;">
+                    <div class="progress-bar" id="pfProgBar" style="width: 0%; background: #f59e0b;"></div>
+                </div>
+            </div>
         </div>
         
         <!-- Charts -->
@@ -2310,6 +2343,36 @@ HTML_TEMPLATE = '''
             const pf = data.power_factor || 0.82;
             document.getElementById('pfValue').innerHTML = pf.toFixed(3);
             drawGauge(pf);
+            
+            // Update Initial PF / progression
+            const initialPf = (data.initial_pf !== undefined && data.initial_pf !== null) ? Number(data.initial_pf) : 0;
+            const initialPfEl = document.getElementById('initialPf');
+            if (initialPfEl) initialPfEl.textContent = initialPf > 0 ? initialPf.toFixed(2) : '--';
+            const progCurrent = document.getElementById('progCurrentPf');
+            if (progCurrent) progCurrent.textContent = pf.toFixed(2);
+            const progTarget = document.getElementById('progTargetPf');
+            if (progTarget) progTarget.textContent = (data.target_pf || 0.95).toFixed(2);
+            const phaseEl = document.getElementById('pfPhaseText');
+            if (phaseEl) {
+                const phaseMap = {
+                    'no_load': 'No Load (PF 0.00)',
+                    'initial': 'Initial (uncorrected)',
+                    'correcting': 'Correcting (cap 1)',
+                    'normal': 'Normal (corrected)',
+                    'surge_drop': 'Surge (PF dropping)',
+                    'surge_correcting': 'Correcting surge (cap 2)',
+                    'normal_surge': 'Normal (post-surge)'
+                };
+                phaseEl.textContent = phaseMap[data.pf_phase] || (data.pf_phase || '--');
+            }
+            const initialTimeEl = document.getElementById('initialPfTime');
+            if (initialTimeEl) initialTimeEl.textContent = data.initial_pf_time || '--';
+            const progBar = document.getElementById('pfProgBar');
+            if (progBar) {
+                const pct = Math.max(0, Math.min(100, pf * 100));
+                progBar.style.width = pct + '%';
+                progBar.style.background = pf >= 0.95 ? '#10b981' : pf >= 0.90 ? '#3b82f6' : pf >= 0.85 ? '#f59e0b' : '#ef4444';
+            }
             
             // Update Energy
             const energy = data.energy_kwh || data.energy_wh / 1000 || 0;
